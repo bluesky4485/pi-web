@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { copyText } from "@/lib/clipboard";
 import { useI18n } from "@/hooks/useI18n";
+import type { MessageKey } from "@/lib/i18n/types";
 
 interface RemoteStatus {
   urls: string[];
@@ -10,7 +11,7 @@ interface RemoteStatus {
   cloudflaredAvailable: boolean;
 }
 
-const ERROR_KEY_BY_CODE: Record<string, string> = {
+const ERROR_KEY_BY_CODE: Record<string, MessageKey> = {
   PASSWORD_REQUIRED: "remote.error.passwordRequired",
   ALREADY_ACTIVE: "remote.error.alreadyActive",
   TIMEOUT: "remote.error.timeout",

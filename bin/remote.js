@@ -8,8 +8,6 @@
 const { spawn, spawnSync } = require("node:child_process");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const crypto = require("node:crypto");
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const QRCode = require("qrcode");
 
 // cloudflared prints this when a quick tunnel is ready.
 const CLOUDFLARED_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
@@ -97,6 +95,11 @@ function spawnCloudflaredTunnel(localUrl, { timeoutMs = 20_000 } = {}) {
 }
 
 async function printQr(text, label) {
+  // qrcode is only needed when a tunnel actually prints its QR code; keeping it
+  // out of module load lets a minimal install (tests, portable) require this
+  // file without the dependency installed.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const QRCode = require("qrcode");
   const qr = await QRCode.toString(text, { type: "terminal" });
   process.stdout.write(`\n${label}\n${qr}\n`);
 }

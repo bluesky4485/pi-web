@@ -8,9 +8,14 @@ import "./globals.css";
 import "./settings.css";
 import "./sidebar.css";
 import "./sidebar-menu.css";
+import "./debug-panel.css";
+import "./system-panels.css";
+import "./session-info.css";
 
 const notoSansMono = Noto_Sans_Mono({
-  subsets: ["latin", "cyrillic"],
+  // Only what every page preloads. The other subsets stay in the font's CSS by `unicode-range`:
+  // the browser fetches one (Cyrillic, Greek) once a page shows its characters.
+  subsets: ["latin"],
   variable: "--font-noto-mono",
   display: "swap",
 });
@@ -19,7 +24,6 @@ export const metadata: Metadata = {
   title: APP_NAME,
   description: "Pi Web interface for the pi coding agent",
   applicationName: APP_NAME,
-  manifest: "/manifest.webmanifest",
   icons: {
     icon: [
       {
@@ -65,6 +69,7 @@ export default function RootLayout({
   return (
     <html lang="en" translate="no" className={`${notoSansMono.variable} notranslate`} suppressHydrationWarning>
       <head>
+        <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
         <meta name="google" content="notranslate" />
         <script
           dangerouslySetInnerHTML={{

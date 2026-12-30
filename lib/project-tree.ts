@@ -1,5 +1,7 @@
 import type { BranchPreview } from "@/lib/types";
 import { withoutMessageSignatures } from "./message-signatures";
+import { isRecord } from "./is-record";
+import { sliceText } from "./text-cut";
 
 // BranchNavigator still traverses recursively, so keep the response tree shallow.
 export const MAX_PROJECTED_TREE_DEPTH = 200;
@@ -21,6 +23,8 @@ export interface SummaryTreeNode {
   };
   children: SummaryTreeNode[];
   compressedEntryIds?: string[];
+  /** How many entries the node folds, when `compressedEntryIds` keeps only some of them. */
+  compressedCount?: number;
   branchPreview?: BranchPreview;
 }
 
@@ -38,12 +42,20 @@ interface SummaryInputNode {
  * bounded preview. Responses with base64 images, tool outputs, or long
  * thinking blocks never leak through the summary path.
  *
+ * `keepEntryId` names the folded ids a reader needs (the branch panel looks
+ * up the leaf and the labeled entries in them); the others go, their number
+ * kept as `compressedCount`. A linear session's every id went out on every
+ * read: 11 bytes an entry, 178 KB at 16.5k entries.
+ *
  * Iterative with an explicit stack: a linear session's projected tree can be
  * thousands of levels deep (see MAX_PROJECTED_TREE_DEPTH), and recursion
  * would overflow the call stack exactly like the TUI bug this module guards
  * against elsewhere.
  */
-export function toSummaryTree(nodes: readonly SummaryInputNode[]): SummaryTreeNode[] {
+export function toSummaryTree(
+  nodes: readonly SummaryInputNode[],
+  options: { keepEntryId?: (entryId: string) => boolean } = {},
+): SummaryTreeNode[] {
   const summaryRoots: SummaryTreeNode[] = [];
   // Frames pair each input node with the summary node under construction.
   const stack: Array<{ input: SummaryInputNode; into: SummaryTreeNode[] } | { input: SummaryInputNode; summary: SummaryTreeNode }> = [];
@@ -52,6 +64,8 @@ export function toSummaryTree(nodes: readonly SummaryInputNode[]): SummaryTreeNo
   while (stack.length > 0) {
     const frame = stack.pop()!;
     const { input } = frame;
+    const compressed = input.compressedEntryIds ?? [];
+    const kept = options.keepEntryId ? compressed.filter(options.keepEntryId) : compressed;
     const summary: SummaryTreeNode = {
       entry: {
         id: input.entry.id,
@@ -60,7 +74,8 @@ export function toSummaryTree(nodes: readonly SummaryInputNode[]): SummaryTreeNo
         timestamp: input.entry.timestamp ?? "",
       },
       children: [],
-      ...(input.compressedEntryIds?.length ? { compressedEntryIds: input.compressedEntryIds } : {}),
+      ...(kept.length ? { compressedEntryIds: kept } : {}),
+      ...(kept.length < compressed.length ? { compressedCount: compressed.length } : {}),
       ...(input.branchPreview ? { branchPreview: input.branchPreview } : {}),
     };
     (frame as { into?: SummaryTreeNode[] }).into!.push(summary);
@@ -77,10 +92,6 @@ type ProjectableTreeNode<T> = {
   compressedEntryIds?: string[];
   branchPreview?: BranchPreview;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function appendPreviewText(current: string, value: unknown): string {
   if (typeof value !== "string" || current.length > MAX_BRANCH_PREVIEW_LENGTH) return current;
@@ -117,7 +128,7 @@ function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
   }
 
   if (text.length > MAX_BRANCH_PREVIEW_LENGTH) {
-    text = text.slice(0, MAX_BRANCH_PREVIEW_LENGTH) + "…";
+    text = `${sliceText(text, 0, MAX_BRANCH_PREVIEW_LENGTH)}…`;
   } else if (!text) {
     text = hasImage
       ? "[image]"

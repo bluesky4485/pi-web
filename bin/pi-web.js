@@ -20,17 +20,15 @@ const { getHelpText, parseCommandLine } = require("./pi-web-options");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { getNextNodeArgs } = require("./pi-web-node-args");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { wireChildProcessLifecycle } = require("./process-lifecycle");
+const { ignoreClosedOutput, wireChildProcessLifecycle } = require("./process-lifecycle");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const remote = require("./remote");
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { rotatePreviewSecrets, getRotationWarning } = require("./rotate-preview-secrets");
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { openInBrowser } = require("./browser-opener");
+const { openWhenServing } = require("./browser-opener");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { createRunRecordTracker, getOpenUrl, getRunDir } = require("./run-records");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { getPackageVersion, runCommand } = require("./pi-web-commands");
+const { checkStartPort, getPackageVersion, runCommand } = require("./pi-web-commands");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { formatReachableAddresses } = require("./network-addresses");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { BIN_NAME } = require("./app-identity");
 
@@ -51,9 +49,10 @@ if (launchOptions.help) {
 }
 
 if (launchOptions.command === "start") {
+  ignoreClosedOutput();
   startServer(launchOptions).catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
+    exitWhenIdle(1);
   });
 } else {
   runCommand(launchOptions).then(
@@ -79,47 +78,21 @@ async function startServer({ port, hostname, openBrowser, remote: remoteMode }) 
   const pkgDir = path.join(__dirname, "..");
   const nextDir = path.join(pkgDir, ".next");
 
-  // Resolve next's CLI entry directly to avoid relying on .bin symlinks (which
-  // may not exist when installed via npx).
-  let nextBin;
-  try {
-    nextBin = require.resolve("next/dist/bin/next", { paths: [pkgDir] });
-  } catch {
-    // Fallback: locate next package root and derive the bin path manually.
-    try {
-      const nextPkg = require.resolve("next/package.json", { paths: [pkgDir] });
-      nextBin = path.join(path.dirname(nextPkg), "dist", "bin", "next");
-    } catch {
-      nextBin = path.join(pkgDir, "node_modules", "next", "dist", "bin", "next");
-    }
-  }
-
-  if (!fs.existsSync(nextDir)) {
-    console.error("Build artifacts not found. Please report this issue.");
-    process.exit(1);
-  }
-
-  // Replace the published preview-mode secrets with fresh random values so the
-  // previewModeId baked into the npm tarball cannot be used to skip the proxy
-  // (via the x-prerender-revalidate header). Must happen before `next start`.
-  const rotation = rotatePreviewSecrets(nextDir);
-  if (!rotation.ok) {
-    console.warn(getRotationWarning(rotation.reason));
-  }
-
   // --- Remote mode setup ---------------------------------------------------
   // cloudflare (default): spawn a cloudflared quick tunnel to 127.0.0.1.
   // tailscale: bind the tailnet IP so only tailnet devices can reach pi-web.
   // both: bind the tailnet IP AND tunnel it through cloudflared, so either
   // entry point works. A password is mandatory (auto-generated when unset).
-  let cloudflaredChild = null;
+  const wantsCloudflare = remoteMode === "cloudflare" || remoteMode === "both";
+  const wantsTailscale = remoteMode === "tailscale" || remoteMode === "both";
   let generatedPassword = false;
   const remoteUrls = [];
+  let cloudflaredChild = null;
+  let remote = null;
 
   if (remoteMode) {
-    const wantsCloudflare = remoteMode === "cloudflare" || remoteMode === "both";
-    const wantsTailscale = remoteMode === "tailscale" || remoteMode === "both";
-
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    remote = require("./remote");
     if (wantsCloudflare && !remote.isCloudflaredAvailable()) {
       console.error(
         `[${BIN_NAME}] --remote requires the cloudflared CLI. Install it `
@@ -146,7 +119,23 @@ async function startServer({ port, hostname, openBrowser, remote: remoteMode }) 
       process.env.PI_WEB_PASSWORD = remote.generatePassword();
       generatedPassword = true;
     }
+  }
 
+  // A check that fails leaves the port to Next.js, as before it existed.
+  // It runs after the remote hostname is decided (so tailscale checks the
+  // binding Next.js will actually use) and before any tunnel is spawned.
+  const portCode = await checkStartPort({ port, hostname, openBrowser }).catch(() => null);
+  if (portCode !== null) {
+    exitWhenIdle(portCode);
+    return;
+  }
+
+  if (!fs.existsSync(nextDir)) {
+    console.error("Build artifacts not found. Please report this issue.");
+    process.exit(1);
+  }
+
+  if (remoteMode) {
     if (wantsCloudflare) {
       try {
         const tunnel = await remote.spawnCloudflaredTunnel(`http://${hostname}:${port}`);
@@ -189,12 +178,20 @@ async function startServer({ port, hostname, openBrowser, remote: remoteMode }) 
   const nextArgs = ["start", "-p", port];
   nextArgs.push("-H", hostname);
 
-  // Always run next's JS entry with node directly — avoids .bin symlink issues
-  // and path-with-spaces problems on Windows when shell: true is used.
-  const child = spawn(process.execPath, getNextNodeArgs(nextBin, nextArgs), {
+  // Always run the JS entry with node directly: avoids .bin symlinks (which may
+  // not exist when installed via npx) and path-with-spaces problems on Windows
+  // when shell: true is used.
+  // Nothing is sent over the IPC channel: the OS closes it however this
+  // launcher ends, SIGKILL included, and the server then shuts itself down
+  // instead of running on with nobody to stop it (lib/server-process.ts).
+  // windowsHide: a launcher without a console (pm2, a Scheduled Task) would
+  // otherwise give the server a visible console window of its own, and closing
+  // it kills the server. Started from a terminal, the server still shares it.
+  const child = spawn(process.execPath, getNextNodeArgs(path.join(__dirname, "next-server.js"), nextArgs), {
     cwd: pkgDir,
-    stdio: ["inherit", "pipe", "inherit"],
-    env: { ...process.env, PI_WEB_HOSTNAME: hostname, PI_WEB_PORT: port },
+    stdio: ["inherit", "pipe", "inherit", "ipc"],
+    env: { ...process.env, PI_WEB_HOSTNAME: hostname, PI_WEB_LAUNCHER_IPC: "1" },
+    windowsHide: true,
   });
   wireChildProcessLifecycle(child);
 
@@ -241,7 +238,11 @@ async function startServer({ port, hostname, openBrowser, remote: remoteMode }) 
     });
   }
 
-  const url = `http://${hostname}:${port}`;
+  let serverReady = false;
+  const url = getOpenUrl(hostname, port);
+  // Next.js repeats the `-H` value in its own "Network:" line, which a wildcard
+  // bind makes unusable; name the interfaces and their addresses instead.
+  const reachable = formatReachableAddresses(hostname, port);
 
   if (remoteMode) {
     console.log(`\n[${BIN_NAME}] Remote access enabled:`);
@@ -255,14 +256,16 @@ async function startServer({ port, hostname, openBrowser, remote: remoteMode }) 
     console.log("");
   }
 
-  let serverReady = false;
   child.stdout.on("data", (chunk) => {
     const text = chunk.toString();
     process.stdout.write(text);
     if (!serverReady && text.includes("Ready")) {
       serverReady = true;
+      if (reachable) process.stdout.write(`${reachable}\n`);
+      // The record needs no wait: status, stop and open list a record only
+      // once its URL answers. The browser waits for the first page.
       if (port !== "0") runRecord.markReady();
-      if (openBrowser) openInBrowser(url);
+      if (openBrowser) openWhenServing({ hostname, port, url });
     }
   });
 }

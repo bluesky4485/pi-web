@@ -1,65 +1,39 @@
-import { useSyncExternalStore } from "react";
 import {
-  parseTerminalTheme,
+  nextTerminalThemePreference,
+  parseTerminalThemePreference,
   TERMINAL_THEME_DEFAULT,
   TERMINAL_THEME_STORAGE_KEY,
   type TerminalTheme,
+  type TerminalThemePreference,
 } from "@/lib/terminal-theme";
+import { createStoredChoice } from "./useStoredChoice";
+import { useTheme } from "./useTheme";
 
-function readStoredTheme(): TerminalTheme {
-  try {
-    return parseTerminalTheme(window.localStorage.getItem(TERMINAL_THEME_STORAGE_KEY));
-  } catch {
-    return TERMINAL_THEME_DEFAULT;
-  }
+const storedTheme = createStoredChoice(
+  TERMINAL_THEME_STORAGE_KEY,
+  parseTerminalThemePreference,
+  TERMINAL_THEME_DEFAULT,
+);
+
+export function setTerminalTheme(next: TerminalThemePreference): void {
+  storedTheme.set(next);
 }
 
-let theme: TerminalTheme | null = null;
-const listeners = new Set<() => void>();
-
-function getSnapshot(): TerminalTheme {
-  if (theme === null) theme = readStoredTheme();
-  return theme;
-}
-
-function notify(): void {
-  listeners.forEach((listener) => listener());
-}
-
-// Another tab chose; `key` is null when that tab cleared its storage.
-function onStorage(event: StorageEvent): void {
-  if (event.key !== null && event.key !== TERMINAL_THEME_STORAGE_KEY) return;
-  const next = readStoredTheme();
-  if (next === theme) return;
-  theme = next;
-  notify();
-}
-
-function subscribe(listener: () => void): () => void {
-  if (listeners.size === 0) {
-    window.addEventListener("storage", onStorage);
-    // Nobody listened for another tab's choice meanwhile.
-    theme = readStoredTheme();
-  }
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0) window.removeEventListener("storage", onStorage);
+/**
+ * Every open terminal shares one choice, kept per browser. "auto" takes the
+ * light or dark of the app's own theme, which follows the system unless the
+ * user picked one, so a dark app on a light system keeps a dark terminal.
+ */
+export function useTerminalTheme(): {
+  preference: TerminalThemePreference;
+  theme: TerminalTheme;
+  nextPreference: TerminalThemePreference;
+} {
+  const preference = storedTheme.use();
+  const { isDark } = useTheme();
+  return {
+    preference,
+    theme: preference === "auto" ? (isDark ? "dark" : "light") : preference,
+    nextPreference: nextTerminalThemePreference(preference),
   };
-}
-
-export function setTerminalTheme(next: TerminalTheme): void {
-  if (next === getSnapshot()) return;
-  theme = next;
-  try {
-    window.localStorage.setItem(TERMINAL_THEME_STORAGE_KEY, next);
-  } catch {
-    // Applies in memory even if the browser cannot save it.
-  }
-  notify();
-}
-
-/** Every open terminal shares one choice, kept per browser. */
-export function useTerminalTheme(): TerminalTheme {
-  return useSyncExternalStore(subscribe, getSnapshot, () => TERMINAL_THEME_DEFAULT);
 }

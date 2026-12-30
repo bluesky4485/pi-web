@@ -11,14 +11,17 @@ const jiti = createJiti(import.meta.url, {
 const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const {
+  AssistantMessageHeader,
   CompactionSummaryDetails,
   MessageView,
   PatchDiffFiles,
   ThinkingBlock,
+  customMessagePreview,
   formatToolDuration,
   getModelDisplayName,
   getTokenEstimateText,
   getToolCallInputText,
+  readImageUnsupportedModel,
   replaceUserMessageText,
 } = await jiti.import("./MessageView.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
@@ -36,10 +39,69 @@ function renderMessage(message, props = {}) {
   );
 }
 
+test("a collapsed grep card shows what was searched for", () => {
+  const html = renderMessage({ role: "assistant", content: [{ type: "toolCall", toolCallId: "grep-preview", toolName: "grep", input: { path: "src", pattern: "TODO" } }] });
+  assert.match(html, />TODO<\/span>/);
+  assert.doesNotMatch(html, />src<\/span>/);
+});
+
 test("updates a reused message when its written files change", () => {
   const props = { message: { role: "assistant", content: [] } };
   assert.equal(MessageView.compare(props, props), true);
   assert.equal(MessageView.compare(props, { ...props, writtenFiles: [{ path: "/tmp/result.txt" }] }), false);
+});
+
+test("on a narrow phone a message's actions drop their labels and keep their titles", () => {
+  const html = renderMessage({ role: "user", content: "Hi", timestamp: 1 }, { entryId: "entry", onFork: () => {}, onEditContent: () => {} });
+  assert.equal(html.match(/class="message-action-label"/g)?.length, 3);
+  for (const title of ["Copy message", "Edit from here — branches within this session", "New session — creates an independent copy from here"]) {
+    assert.ok(html.includes(`title="${title}"`), title);
+  }
+  const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+  assert.match(css, /@media \(max-width: 380px\) \{\s*\.message-action-label \{\s*display: none;\s*\}\s*\}/);
+});
+
+test("a prompt sent during the run offers New session from the entry the wrapper named, not Edit (#1746)", () => {
+  const props = { forkEntryId: "live-entry", onFork: () => {}, onEditContent: () => {} };
+  const html = renderMessage({ role: "user", content: "Hi", timestamp: 1 }, props);
+  assert.ok(html.includes('title="New session — creates an independent copy from here"'));
+  assert.ok(!html.includes('title="Edit from here — branches within this session"'));
+  const without = renderMessage({ role: "user", content: "Hi", timestamp: 1 }, { onFork: () => {} });
+  assert.ok(!without.includes('title="New session — creates an independent copy from here"'));
+  const message = { role: "user", content: "Hi", timestamp: 1 };
+  assert.equal(MessageView.compare({ message, onFork: props.onFork }, { message, ...props, onEditContent: undefined }), false);
+});
+
+test("markdown media in messages carries the session id for local files outside the allowed roots", () => {
+  const sessionId = "01a2c0cd-bc59-7230-88b7-dd75a3f59e93";
+  const markdown = "![ide](/tmp/abm-78022-76006-ide/ide-01.png)";
+  const expected = `/api/files/tmp/abm-78022-76006-ide/ide-01.png?type=read&amp;sessionId=${sessionId}`;
+  const assistant = renderMessage({ role: "assistant", content: [{ type: "text", text: markdown }] }, { sessionId, cwd: "/work/project" });
+  assert.ok(assistant.includes(`src="${expected}"`));
+  const user = renderMessage({ role: "user", content: markdown }, { sessionId, cwd: "/work/project" });
+  assert.ok(user.includes(`src="${expected}"`));
+});
+
+test("streaming headers preserve counts and speed without showing empty metrics", () => {
+  const renderHeader = (props) => renderToStaticMarkup(React.createElement(
+    I18nProvider, null, React.createElement(AssistantMessageHeader, { modelName: "Test Model", ...props }),
+  ));
+  for (const props of [{}, { estimatedTokens: 0, tps: 20 }]) {
+    const html = renderHeader(props);
+    assert.match(html, />Test Model<\/span>/);
+    assert.doesNotMatch(html, /t\/s|Estimated token count while streaming/);
+  }
+  const tokensOnly = renderHeader({ estimatedTokens: 100 });
+  assert.match(tokensOnly, />100<\/span>/);
+  assert.doesNotMatch(tokensOnly, /t\/s/);
+  const streaming = renderHeader({ estimatedTokens: 1234567, tps: 12345.6 });
+  assert.match(streaming, />1234567<\/span>/);
+  assert.match(streaming, /12345\.6 t\/s/);
+
+  const message = { role: "assistant", provider: "test", model: "model", content: [{ type: "text", text: "Response" }] };
+  const complete = renderMessage(message);
+  assert.doesNotMatch(complete, /Estimated token count while streaming/);
+  assert.match(renderMessage(message, { isStreaming: true }), /Estimated token count while streaming/);
 });
 
 test("matches response model aliases and otherwise includes the provider", () => {
@@ -79,6 +141,32 @@ test("previews the first thinking line and reveals the full text with the saved 
   }
 });
 
+test("a reply's terminal escape sequences are not shown as text (#1753)", () => {
+  const previousWindow = globalThis.window;
+  try {
+    for (const expanded of [false, true]) {
+      globalThis.window = { localStorage: { getItem: () => String(expanded) } };
+      const html = renderToStaticMarkup(React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(ThinkingBlock, {
+          block: { type: "thinking", thinking: "\x1b[38;5;5mThinking:\x1b[39m \x1b[39m\x1b[2mInteresting: a plan\nSecond\x1b[22m line" },
+          blockIndex: 0,
+        }),
+      ));
+      assert.doesNotMatch(html, /\x1b|\[\d+(?:;\d+)*m/);
+      assert.match(html, /Thinking: Interesting: a plan/);
+      assert.equal(html.includes("Second line"), expanded);
+    }
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+  const answer = renderMessage({ role: "assistant", content: [{ type: "text", text: "\x1b[1mDone\x1b[0m: **ok**" }] });
+  assert.doesNotMatch(answer, /\x1b|\[\d+m/);
+  assert.match(answer, /Done: <strong>ok<\/strong>/);
+});
+
 test("renders long expanded thinking in pieces and short thinking as one text node (#1196)", () => {
   const previousWindow = globalThis.window;
   globalThis.window = { localStorage: { getItem: () => "true" } };
@@ -88,14 +176,14 @@ test("renders long expanded thinking in pieces and short thinking as one text no
       null,
       React.createElement(ThinkingBlock, { block: { type: "thinking", thinking }, blockIndex: 0 }),
     ));
-    return html.match(/overflow-wrap:anywhere">([\s\S]*)<\/div><\/div>$/)[1];
+    return html.match(/overflow-wrap:anywhere[^"]*">([\s\S]*)<\/div><\/div>$/)[1];
   };
   const piecesOf = (thinking) => {
     const content = contentOf(thinking);
-    const pieces = [...content.matchAll(/<div>([^<]*)<\/div>/g)].map((match) => match[1]);
-    assert.equal(pieces.map((piece) => `<div>${piece}</div>`).join(""), content);
-    assert.ok(pieces.length > 1);
-    return pieces;
+    const matches = [...content.matchAll(/<div style="[^"]*">([^<]*)<\/div>/g)];
+    assert.equal(matches.map((match) => match[0]).join(""), content);
+    assert.ok(matches.length > 1);
+    return matches.map((match) => match[1]);
   };
   try {
     assert.equal(contentOf("First <b>line</b>\n\nSecond line."), "First &lt;b&gt;line&lt;/b&gt;\n\nSecond line.");
@@ -119,6 +207,22 @@ test("shows deferred thinking previews without loading the full content", () => 
   });
   assert.match(html, />Historical first line<\/span>/);
   assert.match(html, /aria-expanded="false"/);
+});
+
+test("keys a streaming reply by its request identity across reconnects", () => {
+  const source = ts.createSourceFile("ChatWindow.tsx", readFileSync(new URL("./ChatWindow.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const keys = [];
+  (function visit(node) {
+    if ((ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) && node.tagName.getText(source) === "MessageView") {
+      const attributes = node.attributes.properties.filter(ts.isJsxAttribute);
+      if (attributes.some((attribute) => attribute.name.getText(source) === "isStreaming" && !attribute.initializer)) {
+        const key = attributes.find((attribute) => attribute.name.getText(source) === "key");
+        keys.push(key?.initializer?.expression?.getText(source));
+      }
+    }
+    ts.forEachChild(node, visit);
+  })(source);
+  assert.deepEqual(keys, ["streamRateKey(message)"]);
 });
 
 test("keys an assistant message's blocks by their place, not the entry id (#1184)", () => {
@@ -229,17 +333,31 @@ test("a write with another argument or an empty file shows every argument as a r
   }
 });
 
-test("input that is still streaming keeps its raw text", () => {
-  const rawInput = "{\"path\":\"a.ts\",\"content\":\"one\\ntwo";
-  const block = { type: "toolCall", toolCallId: "call-write-streaming", toolName: "write", input: {}, rawInput };
-  clearExpandedToolCalls();
-  setToolCallExpanded(block.toolCallId, true);
-  try {
-    const html = renderMessage({ role: "assistant", provider: "anthropic", model: "claude-test", content: [block] });
-    assert.equal(textOf(html).includes(getToolCallInputText(block)), true);
-    assert.ok(!html.includes("<table"));
-  } finally {
+test("streaming input shows the rows pi's partial parse has so far, else its raw text", () => {
+  const cases = [
+    // A multi-line command cut mid-escape: its lines, not `\n` escapes.
+    { id: "call-bash-streaming", toolName: "bash", rawInput: "{\"command\":\"cd /tmp\\nls -l\\", rows: ["command", "cd /tmp\nls -l"] },
+    { id: "call-bash-timeout", toolName: "bash", rawInput: "{\"command\":\"sleep 5\",\"timeout\":3", rows: ["timeout", "3"] },
+    // Nothing parsed yet, or a nested argument begun: the raw text, as before.
+    { id: "call-bash-empty", toolName: "bash", rawInput: "{\"comm", rows: null },
+    { id: "call-edit-streaming", toolName: "edit", rawInput: "{\"path\":\"a.ts\",\"edits\":[{\"oldText\":\"x", rows: null },
+  ];
+  for (const { id, toolName, rawInput, rows } of cases) {
+    const block = { type: "toolCall", toolCallId: id, toolName, input: {}, rawInput };
     clearExpandedToolCalls();
+    setToolCallExpanded(id, true);
+    try {
+      const html = renderMessage({ role: "assistant", provider: "anthropic", model: "claude-test", content: [block] });
+      if (rows) {
+        assert.ok(html.includes("<table"), id);
+        for (const text of rows) assert.ok(textOf(html).includes(text), id);
+      } else {
+        assert.ok(!html.includes("<table"), id);
+        assert.ok(textOf(html).includes(getToolCallInputText(block)), id);
+      }
+    } finally {
+      clearExpandedToolCalls();
+    }
   }
 });
 
@@ -276,6 +394,82 @@ test("an edit call shows no table: its arguments are a list of patches", () => {
   } finally {
     clearExpandedToolCalls();
   }
+});
+
+test("a pending edit previews its edits as a diff until the result's diff replaces it (#1625)", (t) => {
+  const block = {
+    type: "toolCall",
+    toolCallId: "call-edit-pending",
+    toolName: "edit",
+    input: { path: "src/a.ts", edits: [{ oldText: "const keep = 0;\nconst a = 1;", newText: "const keep = 0;\nconst a = 2;" }] },
+  };
+  setToolCallExpanded(block.toolCallId, true);
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  const message = { role: "assistant", provider: "anthropic", model: "claude-test", content: [block] };
+
+  const pending = textOf(renderMessage(message, { toolResults: new Map() }));
+  assert.ok(pending.includes("const a = 1;"));
+  assert.ok(pending.includes("const a = 2;"));
+  assert.ok(pending.includes("const keep = 0;"));
+  assert.ok(!pending.includes('"edits"'), "the diff, not the input JSON");
+
+  const result = {
+    role: "toolResult",
+    toolCallId: block.toolCallId,
+    toolName: "edit",
+    content: [{ type: "text", text: "Successfully replaced 1 block(s) in src/a.ts." }],
+    details: { diff: "", patch: "--- src/a.ts\n+++ src/a.ts\n@@ -7,1 +7,1 @@\n-const a = 1;\n+const a = 3;\n" },
+    isError: false,
+  };
+  const done = textOf(renderMessage(message, { toolResults: new Map([[block.toolCallId, result]]) }));
+  assert.ok(done.includes("const a = 3;"));
+  assert.ok(!done.includes("const a = 2;"), "the preview is gone once the result arrives");
+
+  const failed = { ...result, content: [{ type: "text", text: "Could not find the exact text" }], details: undefined, isError: true };
+  const error = textOf(renderMessage(message, { toolResults: new Map([[block.toolCallId, failed]]) }));
+  assert.ok(error.includes("Could not find the exact text"));
+  assert.ok(!error.includes("const a = 2;"));
+});
+
+test("a tool card stays neutral until its call has a final result, as pi's TUI pending box (#2062)", () => {
+  const block = { type: "toolCall", toolCallId: "call-bash-state", toolName: "bash", input: { command: "sleep 5" } };
+  const message = { role: "assistant", provider: "anthropic", model: "claude-test", content: [block] };
+  const stateOf = (props) => renderMessage(message, props).match(/data-tool-state="(\w+)"/)?.[1];
+  const output = (isError) => ({ role: "toolResult", toolCallId: block.toolCallId, toolName: "bash", content: [{ type: "text", text: "out" }], isError });
+
+  assert.equal(stateOf({ toolResults: new Map() }), "pending", "no result yet");
+  // A shell's live output arrives as a partial result while its clock still ticks.
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]), toolClocks: new Map([[block.toolCallId, { startedAt: 0 }]]) }), "pending");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]), toolClocks: new Map([[block.toolCallId, { durationMs: 5000 }]]) }), "done");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]) }), "done");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(true)]]) }), "error");
+  // pi runs none of an aborted message's calls: no result will come, so it is not "running".
+  assert.equal(stateOf({ toolResults: new Map(), message: { ...message, stopReason: "aborted", errorMessage: "stop" } }), "done");
+});
+
+test("an edit in an aborted or failed message gets no preview: pi never runs it", (t) => {
+  for (const stopReason of ["aborted", "error"]) {
+    const block = {
+      type: "toolCall",
+      toolCallId: `call-edit-${stopReason}`,
+      toolName: "edit",
+      input: { path: "src/a.ts", edits: [{ oldText: "const a = 1;", newText: "const a = 2;" }] },
+    };
+    setToolCallExpanded(block.toolCallId, true);
+    t.after(() => setToolCallExpanded(block.toolCallId, false));
+    const message = { role: "assistant", provider: "anthropic", model: "claude-test", content: [block], stopReason, errorMessage: "boom" };
+    const html = textOf(renderMessage(message, { toolResults: new Map() }));
+    assert.ok(!html.includes("const a = 2;"), stopReason);
+    assert.ok(!html.includes("const a = 1;"), stopReason);
+  }
+});
+
+test("a pending edit with no edits to preview shows its input instead of nothing", (t) => {
+  const block = { type: "toolCall", toolCallId: "call-edit-other", toolName: "str_replace_editor", input: { path: "f", old_str: "a", new_str: "b" } };
+  setToolCallExpanded(block.toolCallId, true);
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  const html = renderMessage({ role: "assistant", provider: "anthropic", model: "claude-test", content: [block] }, { toolResults: new Map() });
+  assert.ok(textOf(html).includes("old_str"));
 });
 
 test("a read, a subagent and a flat MCP call show one row per argument", (t) => {
@@ -393,6 +587,26 @@ Review the supplied files.
 
 src/main.ts`;
 
+test("a reply's usage line reads like pi's TUI footer, then the turn's time", () => {
+  const usage = { input: 1_234, output: 567, cacheRead: 85_312, cacheWrite: 12, cost: { total: 0.00362 } };
+  const html = renderMessage(
+    { role: "assistant", provider: "anthropic", model: "claude-test", content: [{ type: "text", text: "Done." }], stopReason: "stop", usage },
+    { turnDurationMs: 10_000 },
+  );
+  // The arrows and the clock are drawn as SVG; their characters and words stay
+  // as font-size 0 text, so a copied selection reads like the footer.
+  assert.equal(html.match(/<svg[^>]*aria-hidden="true"/g)?.length, 3);
+  const text = html.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<span style="font-size:0">([^<]*)<\/span>/g, "$1");
+  // Each count is its own span; the spaces between them stay in the text.
+  assert.match(text, /<span>↑1\.2k<\/span> <span>↓567<\/span> <span>R85k<\/span> <span>W12<\/span> <span>\$0\.0036<\/span> <span>·<\/span> <span>took 10s<\/span>/);
+  // Zero counts are left out, as in the footer.
+  const bare = renderMessage({
+    role: "assistant", provider: "anthropic", model: "claude-test", content: [{ type: "text", text: "Done." }], stopReason: "stop",
+    usage: { input: 12_000_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
+  });
+  assert.match(bare.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<span style="font-size:0">([^<]*)<\/span>/g, "$1"), /<span>↑12M<\/span><\/div>/);
+});
+
 test("renders a provider error when the assistant message has no content", () => {
   const html = renderMessage({
     role: "assistant",
@@ -454,6 +668,30 @@ test("offers compaction on an unanswered truncation and keeps its error with the
   assert.equal(compacted, 0);
 });
 
+test("the Compact context button does not hand its click event to the compaction", () => {
+  // onClick={onCompact} passed the React click event as the compaction's
+  // instructions. The event is not JSON-serializable, so the POST failed with
+  // "Converting circular structure to JSON" and nothing was compacted.
+  const source = ts.createSourceFile("MessageView.tsx", readFileSync(new URL("./MessageView.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const buttons = [];
+  (function visit(node) {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === "button"
+      && node.getText(source).includes("chat.compactContext")) {
+      buttons.push(node);
+    }
+    ts.forEachChild(node, visit);
+  })(source);
+  assert.equal(buttons.length, 1, "the truncation notice keeps one Compact context button");
+  const onClick = buttons[0].openingElement.attributes.properties
+    .filter(ts.isJsxAttribute)
+    .find((attribute) => attribute.name.getText(source) === "onClick");
+  assert.ok(
+    onClick?.initializer && ts.isJsxExpression(onClick.initializer)
+      && onClick.initializer.expression && ts.isArrowFunction(onClick.initializer.expression),
+    "the Compact context button must call the compaction without its click event",
+  );
+});
+
 test("renders partial assistant content before the provider error", () => {
   const html = renderMessage({
     role: "assistant",
@@ -468,6 +706,51 @@ test("renders partial assistant content before the provider error", () => {
   assert.match(html, /Error: Connection closed/);
 });
 
+test("a stopped reply says Stopped, never the abort error its provider's client threw", () => {
+  for (const errorMessage of ["Request aborted", "This operation was aborted", "OpenAI Responses stream ended before a terminal response event"]) {
+    const html = renderMessage({
+      role: "assistant",
+      provider: "openai",
+      model: "gpt-test",
+      content: [{ type: "text", text: "Partial response" }],
+      stopReason: "aborted",
+      errorMessage,
+    });
+    assert.match(html, /Partial response/);
+    assert.match(html, />Stopped</);
+    assert.ok(!html.includes(errorMessage), errorMessage);
+  }
+
+  // Stopped while it streamed a tool call's arguments: the call never ran, so
+  // its card has no result, and the line under it says why.
+  const html = renderMessage({
+    role: "assistant",
+    provider: "anthropic",
+    model: "claude-test",
+    content: [
+      { type: "text", text: "Writing the file." },
+      { type: "toolCall", toolCallId: "call-stopped-write", toolName: "write", input: { path: "a.txt" } },
+    ],
+    stopReason: "aborted",
+    errorMessage: "This operation was aborted",
+  }, { toolResults: new Map() });
+  assert.ok(html.indexOf(">Stopped<") > html.indexOf("a.txt"));
+});
+
+test("a stopped reply's mark leads its usage line instead of a line of its own", () => {
+  const html = renderMessage({
+    role: "assistant",
+    provider: "anthropic",
+    model: "claude-test",
+    content: [{ type: "text", text: "Partial response" }],
+    stopReason: "aborted",
+    errorMessage: "This operation was aborted",
+    usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
+  }, { turnDurationMs: 12_000 });
+  assert.match(html, /<span>Stopped<\/span> <span>·<\/span> <span><span[^>]*>↑<\/span>/);
+  assert.equal(html.split(">Stopped<").length, 2);
+});
+
 test("marks persisted assistant messages with their source entry", () => {
   const html = renderMessage({
     role: "assistant",
@@ -480,16 +763,34 @@ test("marks persisted assistant messages with their source entry", () => {
   assert.match(html, /data-entry-id="assistant-entry"/);
 });
 
-test("renders a complete SDK skill expansion as a compact command", () => {
+test("renders a complete SDK skill expansion as a collapsed skill block, as pi's TUI does", () => {
   const html = renderMessage({
     role: "user",
     content: COMPLETE_SKILL_EXPANSION,
   });
 
-  assert.match(html, /\/skill:review/);
-  assert.match(html, /src\/main\.ts/);
+  assert.match(html, /Skill: /);
+  assert.match(html, />review</);
+  assert.match(html, /<p>src\/main\.ts<\/p>/);
   assert.match(html, /aria-expanded="false"/);
   assert.doesNotMatch(html, /Review the supplied files/);
+  assert.doesNotMatch(html, /&lt;skill/);
+});
+
+test("a session quoted in a skill's arguments shows as its own block", () => {
+  const html = renderMessage({
+    role: "user",
+    content: COMPLETE_SKILL_EXPANSION.replace(
+      "src/main.ts",
+      'src/main.ts\n\n<session-reference title="甲" id="01a1d03f-83b1-7311-b88e-4fa7a73ace2f" path="/x.jsonl" messages="2">\nUser: hi\n</session-reference>',
+    ),
+  });
+
+  assert.match(html, /<p>src\/main\.ts<\/p>/);
+  assert.match(html, />甲</);
+  assert.equal(html.split('aria-expanded="false"').length, 3);
+  assert.doesNotMatch(html, /session-reference/);
+  assert.doesNotMatch(html, /User: hi/);
 });
 
 test("does not collapse incomplete skill-looking user text", () => {
@@ -531,14 +832,13 @@ test("keeps assistant soft line breaks as Markdown paragraphs", () => {
   assert.doesNotMatch(html, /<br/);
 });
 
-test("renders lone carriage returns in compact command arguments as line breaks", () => {
+test("renders lone carriage returns in a skill's arguments as line breaks", () => {
   const html = renderMessage({
     role: "user",
     content: COMPLETE_SKILL_EXPANSION.replace("src/main.ts", "src/main.ts\rsrc/app.ts"),
   });
 
-  assert.match(html, /\/skill:review/);
-  assert.match(html, /src\/main\.ts\nsrc\/app\.ts/);
+  assert.match(html, /src\/main\.ts<br\/>src\/app\.ts/);
   assert.doesNotMatch(html, /\r/);
 });
 
@@ -601,6 +901,34 @@ test("marks apply_patch returned failures as errors even when isError is unset",
   assert.doesNotMatch(html, /border:1px solid rgba\(34,197,94,0\.25\)/);
 });
 
+test("labels the missing old side of a file an apply_patch adds", () => {
+  const block = {
+    type: "toolCall",
+    toolCallId: "call-patch-2",
+    toolName: "apply_patch",
+    input: {
+      input: "*** Begin Patch\n*** Add File: src/new.ts\n+fresh\n*** Update File: src/kept.ts\n-old\n+new\n*** End Patch",
+    },
+  };
+  clearExpandedToolCalls();
+  setToolCallExpanded(block.toolCallId, true);
+  try {
+    const html = renderMessage({
+      role: "assistant",
+      provider: "openai",
+      model: "gpt-test",
+      content: [block],
+    });
+
+    assert.match(html, /title="New file"/);
+    assert.match(html, /title="src\/new\.ts"/);
+    assert.equal(html.split('title="src/kept.ts"').length - 1, 2, "the updated file names both columns");
+    assert.doesNotMatch(html, /title="Before"|title="After"/);
+  } finally {
+    clearExpandedToolCalls();
+  }
+});
+
 test("collapses a displayed custom message from its header alone", () => {
   const custom = (props) => renderMessage({
     role: "custom",
@@ -631,6 +959,50 @@ test("collapses a displayed custom message from its header alone", () => {
   );
 });
 
+test("shows the applied diff in two columns only when the tool call is expanded", (t) => {
+  const block = {
+    type: "toolCall",
+    toolCallId: "call-edit-1",
+    toolName: "edit",
+    input: { path: "/tmp/file.txt", edits: [{ oldText: "two", newText: "TWO" }] },
+  };
+  const result = {
+    role: "toolResult",
+    toolCallId: block.toolCallId,
+    content: [{ type: "text", text: "ok" }],
+    details: {
+      patch: [
+        "--- /tmp/file.txt",
+        "+++ /tmp/file.txt",
+        "@@ -1,2 +1,2 @@",
+        " one",
+        "-two",
+        "+TWO",
+      ].join("\n"),
+    },
+  };
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  const render = () => renderMessage({
+    role: "assistant",
+    provider: "anthropic",
+    model: "claude-test",
+    content: [block],
+  }, { toolResults: new Map([[block.toolCallId, result]]) });
+
+  const collapsed = render();
+  assert.match(collapsed, /file\.txt/);
+  assert.doesNotMatch(collapsed, />two<|>TWO</);
+
+  setToolCallExpanded(block.toolCallId, true);
+  const html = render();
+  // The diff stands in for the input, which is the same change.
+  assert.doesNotMatch(html, /oldText/);
+  assert.match(html, /var\(--danger\)/);
+  assert.match(html, /var\(--success\)/);
+  assert.match(html, />two</);
+  assert.match(html, />TWO</);
+});
+
 test("renders custom-message images as buttons that open a larger preview", () => {
   const html = renderMessage({
     role: "custom",
@@ -643,7 +1015,7 @@ test("renders custom-message images as buttons that open a larger preview", () =
   assert.match(html, /<img[^>]+src="data:image\/png;base64,YWJj"/);
 });
 
-test("shows tool-result images while the tool details stay collapsed", () => {
+test("shows tool-result images only when the tool call is expanded", (t) => {
   const block = {
     type: "toolCall",
     toolCallId: "call-shot-1",
@@ -658,17 +1030,23 @@ test("shows tool-result images while the tool details stay collapsed", () => {
       { type: "image", data: "YWJj", mimeType: "image/png" },
     ],
   };
-  const html = renderMessage({
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  const render = () => renderMessage({
     role: "assistant",
     provider: "anthropic",
     model: "claude-test",
     content: [block],
   }, { toolResults: new Map([[block.toolCallId, result]]) });
 
+  const collapsed = render();
+  assert.match(collapsed, /page_screenshot/);
+  assert.doesNotMatch(collapsed, /<img|captured-1280x720/);
+
+  setToolCallExpanded(block.toolCallId, true);
+  const html = render();
   assert.match(html, /<button[^>]+aria-label="Preview image"[^>]*>/);
   assert.match(html, /<img[^>]+src="data:image\/png;base64,YWJj"/);
-  assert.doesNotMatch(html, /captured-1280x720/);
-  assert.doesNotMatch(html, /"tabId"/);
+  assert.match(html, /captured-1280x720/);
 });
 
 test("uses the unanswered truncation notice for an empty length reply", () => {
@@ -800,7 +1178,9 @@ test("a codemode call with no script or streaming input falls back to a plain bo
   t.after(() => setToolCallExpanded(streaming.toolCallId, false));
   const streamingText = textOf(renderCodemode(streaming));
   assert.match(streamingText, /Generating parameters/);
-  assert.match(streamingText, /\{"code":"const secret/);
+  // The script so far, through the partial parse, rather than its JSON.
+  assert.match(streamingText, /codeconst secret/);
+  assert.doesNotMatch(streamingText, /\{"code"/);
   assert.doesNotMatch(streamingText, /Tool calls/);
 
   const other = { type: "toolCall", toolCallId: "call-codemode-other", toolName: "codemode", input: { script: "x" } };
@@ -890,7 +1270,8 @@ test("collapses the compaction summary to its title and token count, as pi's TUI
     null,
     React.createElement(CompactionSummaryDetails, { summary }),
   ));
-  assert.match(details, /following summary/);
+  // The header already says it was compacted; the summary follows with no sentence restating that.
+  assert.doesNotMatch(details, /following summary/);
   assert.match(details, /Ship the parser fix/);
   assert.match(details, /File context: 1 read, 1 modified/);
   assert.match(details, /lib\/read\.ts/);
@@ -919,6 +1300,42 @@ function renderPatchFiles(files, layout) {
 function countIn(haystack, needle) {
   return haystack.split(needle).length - 1;
 }
+
+// pi-hashline-edit-pro's insert/replace address lines by anchor and name no file (#1460).
+test("a call that names no file is labelled with the one file its result's patch changed", () => {
+  const block = { type: "toolCall", toolCallId: "call-insert-path", toolName: "insert", input: { anchor: "kqzmv", direction: "after", text: "x" } };
+  const resultWith = (patch) => ({
+    role: "toolResult",
+    toolCallId: block.toolCallId,
+    toolName: "insert",
+    content: [{ type: "text", text: "Successfully inserted in src/demo.ts." }],
+    details: { patch },
+  });
+  const render = (result) => renderMessage(
+    { role: "assistant", provider: "anthropic", model: "claude-test", content: [block] },
+    { toolResults: result ? new Map([[block.toolCallId, result]]) : new Map() },
+  );
+
+  const html = render(resultWith(EDIT_PATCH.replace("--- a/", "--- ").replace("+++ b/", "+++ ")));
+  assert.match(html, />src\/demo\.ts</);
+  assert.doesNotMatch(html, />kqzmv</);
+
+  // No result yet, or a patch over two files: the first argument, as before.
+  assert.match(render(undefined), />kqzmv</);
+  const onePatch = (file) => `--- ${file}\n+++ ${file}\n@@ -1,1 +1,1 @@\n-old\n+new\n`;
+  const twoFiles = onePatch("src/demo.ts") + onePatch("src/other.ts");
+  assert.match(render(resultWith(twoFiles)), />kqzmv</);
+});
+
+test("a call's own path stays its label over its result's patch", () => {
+  const block = { type: "toolCall", toolCallId: "call-edit-own-path", toolName: "edit", input: { path: "src/given.ts" } };
+  const result = { role: "toolResult", toolCallId: block.toolCallId, toolName: "edit", content: [{ type: "text", text: "ok" }], details: { patch: EDIT_PATCH } };
+  const html = renderMessage(
+    { role: "assistant", provider: "anthropic", model: "claude-test", content: [block] },
+    { toolResults: new Map([[block.toolCallId, result]]) },
+  );
+  assert.match(html, />src\/given\.ts</);
+});
 
 test("an edit card draws the applied patch in two columns while there is room", () => {
   const block = { type: "toolCall", toolCallId: "call-edit-columns", toolName: "edit", input: { path: "src/demo.ts" } };
@@ -971,18 +1388,18 @@ test("one column names a file section by the file's own path, not by Before and 
 `);
   const html = renderPatchFiles(files, "stacked");
 
-  assert.ok(html.includes("b/one.ts"), "the first file names its section");
-  assert.ok(html.includes("b/two.ts"), "the second file names its section");
+  assert.ok(html.includes(">one.ts<"), "the first file names its section");
+  assert.ok(html.includes(">two.ts<"), "the second file names its section");
   assert.ok(!html.includes(">Before<") && !html.includes(">After<"), "two labels over one column read as two columns");
 });
 
 test("the layout is the viewport's choice, taken once for both the patch input and the patch result", () => {
   const source = readFileSync(new URL("./MessageView.tsx", import.meta.url), "utf8");
 
-  // Both the applied-patch card and a result's patch render through SplitFilesView,
-  // so a phone never gets one of each.
+  // The applied-patch card, a result's patch and a pending edit's preview all
+  // render through SplitFilesView, so a phone never gets one of each.
   assert.match(source, /const layout: PatchDiffLayout = useIsMobile\(\) \? "stacked" : "split";/);
-  assert.equal(countIn(source, "<SplitFilesView"), 2);
+  assert.equal(countIn(source, "<SplitFilesView"), 3);
 });
 
 test("one column numbers a removed line by the old file and every other line by the new one", () => {
@@ -1018,6 +1435,65 @@ test("one column names a deleted file's section by its old path", () => {
 +b
 `), "stacked");
 
-  assert.ok(html.includes(">a/gone.ts<"));
+  assert.ok(html.includes(">gone.ts<"));
   assert.ok(!html.includes("/dev/null"));
+});
+
+test("a read image the model saw as a placeholder says so on the card, collapsed or not", (t) => {
+  const block = { type: "toolCall", toolCallId: "read-image-unsupported", toolName: "read", input: { path: "red.png" } };
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  const message = { role: "assistant", provider: "fake", model: "text-only", content: [block] };
+  // What pi 1.6's read tool returns for a model without image input.
+  const result = {
+    role: "toolResult",
+    toolCallId: block.toolCallId,
+    toolName: "read",
+    content: [{ type: "text", text: "Read image file [image/png]" }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
+    details: { imageUnsupportedByModel: "text-only" },
+    isError: false,
+  };
+  const notice = "[text-only does not support images; it saw a placeholder instead]";
+  for (const expanded of [false, true]) {
+    setToolCallExpanded(block.toolCallId, expanded);
+    const html = renderMessage(message, { toolResults: new Map([[block.toolCallId, result]]) });
+    assert.ok(textOf(html).includes(notice), expanded ? "expanded" : "collapsed");
+    assert.equal(/<img/.test(html), expanded, "the image shows only when expanded");
+  }
+
+  setToolCallExpanded(block.toolCallId, true);
+  const seen = renderMessage(message, { toolResults: new Map([[block.toolCallId, { ...result, details: undefined }]]) });
+  assert.ok(!textOf(seen).includes("does not support images"), "a vision model's read has no notice");
+});
+
+test("readImageUnsupportedModel reads only a read result's model name", () => {
+  assert.equal(readImageUnsupportedModel("read", { imageUnsupportedByModel: "m" }), "m");
+  assert.equal(readImageUnsupportedModel("bash", { imageUnsupportedByModel: "m" }), null);
+  assert.equal(readImageUnsupportedModel("read", { imageUnsupportedByModel: "" }), null);
+  assert.equal(readImageUnsupportedModel("read", { imageUnsupportedByModel: 3 }), null);
+  assert.equal(readImageUnsupportedModel("read", undefined), null);
+});
+
+test("a collapsed custom message's preview never ends in half an emoji", () => {
+  // 299 letters, then an emoji whose two UTF-16 halves straddle the 300th place.
+  const preview = customMessagePreview(`${"a".repeat(299)}\u{1F680} and more`);
+  assert.equal(preview, "a".repeat(299));
+  assert.equal(preview.isWellFormed(), true);
+  assert.equal(customMessagePreview(`${"a".repeat(298)}\u{1F680} and more`), `${"a".repeat(298)}\u{1F680}`);
+});
+
+test("an apply_patch header's file list never ends in half an emoji", () => {
+  // The joined paths are cut at 120 units: 119 letters, then an emoji across the cut.
+  const html = renderMessage({
+    role: "assistant",
+    provider: "openai",
+    model: "gpt-test",
+    content: [{
+      type: "toolCall",
+      toolCallId: "call-patch-emoji",
+      toolName: "apply_patch",
+      input: { input: `*** Begin Patch\n*** Add File: ${"a".repeat(119)}\u{1F680}.md\n+x\n*** End Patch` },
+    }],
+  });
+  assert.match(html, new RegExp(`${"a".repeat(119)}<`));
+  assert.doesNotMatch(html, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
 });

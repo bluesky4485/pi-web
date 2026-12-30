@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
 
 // The hook runs here against a stand-in for React's hooks (one component,
@@ -8,7 +8,7 @@ import { createJiti } from "jiti";
 // localStorage, so what each path shows and saves can be played out.
 const shimPath = fileURLToPath(new URL("./__fixtures__/react-hook-shim.mjs", import.meta.url));
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: shimPath } });
-const { renderHook } = await import(shimPath);
+const { renderHook } = await import(pathToFileURL(shimPath).href);
 const { useResizablePanel } = await jiti.import("./useResizablePanel.ts");
 
 function emitter(extra = {}) {
@@ -69,14 +69,17 @@ function mount({ storedHeight, persistClamp, room }) {
   return { view, resize, key, shown: () => view.result.width, saved: () => stored.get(KEY) };
 }
 
-test("by default a window too short for the stored size saves the smaller one (both AppShell panels)", () => {
+test("by default a clamp sticks in this window without changing the browser default", () => {
   const panel = mount({ storedHeight: 400, room: 300 });
   assert.equal(panel.shown(), 300);
-  assert.equal(panel.saved(), "300");
+  assert.equal(panel.saved(), "400");
   panel.resize(250);
-  assert.equal(panel.saved(), "250");
+  assert.equal(panel.shown(), 250);
+  assert.equal(panel.saved(), "400");
   panel.resize(600);
-  assert.equal(panel.shown(), 250, "the stored size was lost");
+  assert.equal(panel.shown(), 250);
+  panel.key("ArrowDown");
+  assert.equal(panel.saved(), "262", "an explicit resize updates the browser default");
 });
 
 test("without persistClamp a short window shows less, saves nothing and grows back", () => {
@@ -159,4 +162,29 @@ test("without persistClamp a click on the separator saves nothing", () => {
   assert.equal(panel.saved(), "400", "not the short window's clamp");
   panel.resize(1000);
   assert.equal(panel.shown(), 400, "back to the user's size");
+});
+
+test("the saved size is there from the first render, not after a restore", () => {
+  mounted?.unmount();
+  stored.clear();
+  stored.set(KEY, "400");
+  const widths = [];
+  const widthRef = { current: 240 };
+  mounted = renderHook(() => {
+    const panel = useResizablePanel({
+      ariaLabel: "Resize",
+      cssVariable: "--test-width",
+      defaultWidth: 240,
+      getMaxWidth: () => 380,
+      growthDirection: "right",
+      maxWidth: 800,
+      minWidth: 120,
+      storageKey: KEY,
+      widthRef,
+    });
+    widths.push(panel.width);
+    return panel;
+  });
+  // The width transitions: a first render at 240 slid to 380 on every load.
+  assert.deepEqual([...new Set(widths)], [380]);
 });

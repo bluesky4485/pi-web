@@ -1,10 +1,14 @@
-import { randomBytes } from "crypto";
-import { existsSync, writeFileSync } from "fs";
+import { randomBytes, randomUUID } from "crypto";
+import { existsSync, readFileSync, statSync, writeFileSync } from "fs";
+import { dirname } from "path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { forkSessionName, sessionDisplayTitle } from "./session-fork-name";
 import { scanSessionFileInfo } from "./session-list-scanner";
 import { readSubagentRun } from "./subagents";
-import type { SessionEntry } from "./types";
+import { SIDE_SESSION_NAME } from "./session-family";
+import { writeUnflushedSession } from "./session-file-write";
+import { createSessionToolSelectionEntry, readSessionToolSelection } from "./session-tool-selection";
+import { createSideBoundaryEntry, createSideMetadataEntry, readSideRelation, sideExecutableToolNames } from "./side-session";
 
 /**
  * The sidebar's Fork: pi's `/clone` (a copy of the current branch, positioned
@@ -13,7 +17,7 @@ import type { SessionEntry } from "./types";
  * named: the source's title plus a short random suffix (session-fork-name.ts).
  */
 
-export type SessionForkRefusal = "not_found" | "unsaved" | "empty" | "subagent";
+export type SessionForkRefusal = "not_found" | "unsaved" | "empty" | "subagent" | "side" | "cwd-invalid" | "cwd-exists";
 
 export class SessionForkError extends Error {
   constructor(readonly code: SessionForkRefusal, message: string) {
@@ -64,6 +68,89 @@ export function forkSessionBranch(
   liveLeafId?: string | null,
   sourceTitle?: string | null,
 ): { sessionId: string; path: string; name: string | undefined } {
+  return copySessionBranch(sourcePath, liveLeafId, (manager) => (sourceTitle === null ? undefined : forkSessionName(
+    sourceTitle?.trim() || manager.getSessionId().slice(0, 12),
+    randomBytes(2).toString("hex"),
+    typeof manager.getHeader()?.parentSession === "string",
+  )));
+}
+
+/**
+ * The same copy as a side chat (ADR 0007, `lib/side-session.ts`): the metadata
+ * entry goes directly after the header, where the list's bounded head read
+ * finds it, with the first copied entry chained under it, and the hidden
+ * boundary message goes last, as the new leaf. A parent reads its tool pin from
+ * the whole file, and the copy holds one branch, so the pin is written again
+ * before the boundary: one set on another branch still binds the side chat. The
+ * copy is brand new and has no wrapper yet, so this is the only rewrite it ever
+ * gets.
+ */
+export function createSideSession(
+  sourcePath: string,
+  liveLeafId?: string | null,
+  name: string = SIDE_SESSION_NAME,
+): { sessionId: string; path: string } {
+  const copy = copySessionBranch(sourcePath, liveLeafId, () => name);
+  const [header, first, ...rest] = readFileSync(copy.path, "utf8").trimEnd().split("\n");
+  const firstEntry = JSON.parse(first) as { parentId?: string | null };
+  const metadata = createSideMetadataEntry(copy.sourceSessionId, `side-${randomUUID()}`, firstEntry.parentId ?? null);
+  firstEntry.parentId = metadata.id;
+  const leaf = JSON.parse(rest.at(-1) ?? first) as { id: string };
+  const pin = copy.toolSelection && createSessionToolSelectionEntry(copy.toolSelection, `side-tools-${randomUUID()}`, leaf.id);
+  // The tools the side chat may run, so the boundary message names them
+  // (its request sends the parent's full loadout instead, ADR 0007).
+  const permittedTools = sideExecutableToolNames(copy.toolSelection, copy.branchSystemMessages);
+  const boundary = createSideBoundaryEntry(`side-boundary-${randomUUID()}`, pin?.id ?? leaf.id, permittedTools);
+  const added = [...(pin ? [pin] : []), boundary].map((entry) => JSON.stringify(entry));
+  writeFileSync(copy.path, [header, JSON.stringify(metadata), JSON.stringify(firstEntry), ...rest, ...added].join("\n") + "\n", { encoding: "utf8" });
+  return { sessionId: copy.sessionId, path: copy.path };
+}
+
+/**
+ * pi's Fork for a session whose folder is gone (pi 1.5.2, `switchToForkedSession()`):
+ * `SessionManager.forkFrom()` copies the whole file, every branch and its
+ * `session_info` names, into a new session of `targetCwd`, filed under that
+ * folder's session directory, header `parentSession` = the source. The source
+ * stays as it was. Like the sidebar's Fork, it runs on disk with no runtime,
+ * and refuses what that refuses: a subagent's or side chat's metadata would
+ * fold the copy into a family it no longer belongs to. Offered only where pi
+ * offers it: a source whose own folder still exists is refused (`cwd-exists`).
+ */
+export function forkSessionIntoCwd(sourcePath: string, targetCwd: string): { sessionId: string; path: string } {
+  if (!existsSync(sourcePath)) throw new SessionForkError("not_found", "Session not found");
+  let isDirectory = false;
+  try {
+    isDirectory = statSync(targetCwd).isDirectory();
+  } catch {
+    // Missing or unreadable: refused below.
+  }
+  if (!isDirectory) throw new SessionForkError("cwd-invalid", `Directory does not exist: ${targetCwd}`);
+
+  const source = SessionManager.open(sourcePath);
+  const sourceCwd = source.getCwd();
+  if (sourceCwd && existsSync(sourceCwd)) {
+    throw new SessionForkError("cwd-exists", `The session's folder still exists: ${sourceCwd}`);
+  }
+  const entries = source.getEntries();
+  if (readSubagentRun(entries, "", sourcePath)) {
+    throw new SessionForkError("subagent", "A subagent session cannot be forked");
+  }
+  if (readSideRelation(entries)) throw new SessionForkError("side", "A side chat cannot be forked");
+  if (!entries.some((entry) => entry.type === "message")) {
+    throw new SessionForkError("empty", "Nothing to fork: the session has no messages");
+  }
+
+  const fork = SessionManager.forkFrom(sourcePath, targetCwd);
+  const path = fork.getSessionFile();
+  if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
+  return { sessionId: fork.getSessionId(), path };
+}
+
+function copySessionBranch(
+  sourcePath: string,
+  liveLeafId: string | null | undefined,
+  nameFor: (source: SessionManager) => string | undefined,
+): { sessionId: string; path: string; name: string | undefined; sourceSessionId: string; toolSelection: string[] | undefined; branchSystemMessages: ReturnType<typeof collectBranchSystemMessages> } {
   const live = liveLeafId !== undefined;
   // SessionManager.open() of a missing path silently starts an empty session.
   if (!existsSync(sourcePath)) {
@@ -71,7 +158,9 @@ export function forkSessionBranch(
       ? new SessionForkError("unsaved", "This session has not been saved yet. Send a message before forking it.")
       : new SessionForkError("not_found", "Session not found");
   }
-  const manager = SessionManager.open(sourcePath);
+  // The copy goes beside the source, where its family is. Since pi 1.8, open()
+  // without a session directory files new sessions under the cwd's default one.
+  const manager = SessionManager.open(sourcePath, dirname(sourcePath));
   const leafId = live ? liveLeafId : manager.getLeafId();
   if (!leafId) throw new SessionForkError("empty", "Nothing to fork: the session has no messages");
   // The wrapper's leaf is an entry not written yet.
@@ -82,19 +171,23 @@ export function forkSessionBranch(
   const branch = manager.getBranch(leafId);
   // A copy carrying a subagent's metadata would be read as that subagent and
   // folded, out of sight, into its parent's family.
-  if (readSubagentRun(branch as unknown as SessionEntry[], "", sourcePath)) {
+  if (readSubagentRun(branch, "", sourcePath)) {
     throw new SessionForkError("subagent", "A subagent session cannot be forked");
+  }
+  // The same read for a side chat: forking it would leak its parent's context
+  // into a visible session (ADR 0007; promote is the intended path).
+  if (readSideRelation(branch)) {
+    throw new SessionForkError("side", "A side chat cannot be forked");
   }
   if (!branch.some((entry) => entry.type === "message")) {
     throw new SessionForkError("empty", "Nothing to fork: the session has no messages");
   }
 
   // Read before createBranchedSession() repoints the instance to the copy.
-  const name = sourceTitle === null ? undefined : forkSessionName(
-    sourceTitle?.trim() || manager.getSessionId().slice(0, 12),
-    randomBytes(2).toString("hex"),
-    typeof manager.getHeader()?.parentSession === "string",
-  );
+  const name = nameFor(manager);
+  const sourceSessionId = manager.getSessionId();
+  const toolSelection = readSessionToolSelection(manager.getEntries());
+  const branchSystemMessages = collectBranchSystemMessages(branch);
   const path = manager.createBranchedSession(leafId);
   // Appended to the copy's file; a shell-only copy keeps it in memory until
   // it is written below.
@@ -102,12 +195,13 @@ export function forkSessionBranch(
   if (path && !existsSync(path)) {
     // pi writes the copy only once it has a user or assistant message; a
     // shell-only branch (pi-web keeps those sessions) is written here.
-    const header = manager.getHeader();
-    if (header) {
-      const content = [header, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-      writeFileSync(path, content, { encoding: "utf8", flag: "wx" });
-    }
+    writeUnflushedSession(manager, path);
   }
   if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
-  return { sessionId: manager.getSessionId(), path, name };
+  return { sessionId: manager.getSessionId(), path, name, sourceSessionId, toolSelection, branchSystemMessages };
+}
+
+/** The branch's system messages: they carry the prompt and the tool loadout. */
+function collectBranchSystemMessages(branch: ReturnType<SessionManager["getBranch"]>) {
+  return branch.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []));
 }

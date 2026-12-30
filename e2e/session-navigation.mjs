@@ -57,15 +57,47 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     }
     await content[id](target).waitFor({ state: "visible" });
   };
+  // A tab the browser opens itself is watched as a CDP target, not as a
+  // Playwright page: on CI, Playwright sometimes never reports such a tab
+  // (no "page" event within 30 s) although the tab loaded and ran. The opened
+  // URL is taken from the target, that tab is closed, and a page of this
+  // context loads the same URL.
+  const browserSession = await browser.newBrowserCDPSession();
+  await browserSession.send("Target.setDiscoverTargets", { discover: true });
+  const pageSession = await context.newCDPSession(page);
+  const { browserContextId } = (await pageSession.send("Target.getTargetInfo")).targetInfo;
+  await pageSession.detach();
   const newTab = async (open) => {
-    const opened = context.waitForEvent("page");
-    await open();
-    const tab = await opened;
+    const known = new Set((await browserSession.send("Target.getTargets")).targetInfos.map((info) => info.targetId));
+    let onTarget;
+    let timer;
+    const opened = new Promise((resolve, reject) => {
+      onTarget = ({ targetInfo }) => {
+        if (targetInfo.type !== "page" || targetInfo.browserContextId !== browserContextId || known.has(targetInfo.targetId)) return;
+        // A new tab starts on about:blank before it navigates to the link.
+        if (targetInfo.url.startsWith(base)) resolve(targetInfo);
+      };
+      browserSession.on("Target.targetCreated", onTarget);
+      browserSession.on("Target.targetInfoChanged", onTarget);
+      timer = setTimeout(() => reject(new Error("no new tab opened within 30 s")), 30_000);
+    });
+    // Awaited only once open() returns; a rejection meanwhile must not be unhandled.
+    opened.catch(() => {});
+    let target;
+    try {
+      await open();
+      target = await opened;
+    } finally {
+      clearTimeout(timer);
+      browserSession.off("Target.targetCreated", onTarget);
+      browserSession.off("Target.targetInfoChanged", onTarget);
+    }
+    await browserSession.send("Target.closeTarget", { targetId: target.targetId });
+    const tab = await context.newPage();
     watch(tab);
     // A cold tab under `next dev` may wait on a compile.
     tab.setDefaultTimeout(60_000);
-    // A new tab starts on about:blank before it navigates to the link.
-    await tab.waitForURL((url) => url.href !== "about:blank", { waitUntil: "domcontentloaded" });
+    await tab.goto(target.url, { waitUntil: "domcontentloaded" });
     return tab;
   };
   const markDocument = (target) => target.evaluate(() => { window.__piNavMarker = "kept"; });
@@ -113,9 +145,10 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     const menu = page.getByRole("menu", { name: "Session actions" });
     await menu.waitFor();
     const items = (await menu.getByRole("menuitem").allInnerTexts()).map((text) => text.split("\n")[0].trim());
-    // After the actions that manage the session, just before Delete; never first (it would take the focus).
-    assert.deepEqual(items.slice(-2), ["Open in new tab", "Delete…"], `menu items: ${items.join(" | ")}`);
-    assert.equal(items[items.length - 3], "Archive", `menu items: ${items.join(" | ")}`);
+    // After the actions that manage the session, beside Insert into chat (which
+    // only adds a chip) and Copy session ID, just before Delete; never first (it would take the focus).
+    assert.deepEqual(items.slice(-4), ["Insert into chat", "Copy session ID", "Open in new tab", "Delete…"], `menu items: ${items.join(" | ")}`);
+    assert.equal(items[items.length - 5], "Archive", `menu items: ${items.join(" | ")}`);
     let tab = await newTab(() => menu.getByRole("menuitem", { name: /^Open in new tab/ }).click());
     await expectShows(tab, b.id);
     await expectShows(page, a.id);
@@ -128,6 +161,25 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     await expectShows(tab, b.id);
     await expectShows(page, a.id);
     console.log("PASS: right-click and ⋯ menus open the clicked row's session in a new tab (click and T)");
+
+    // Copy session ID copies the clicked row's id, not the open session's, and opens nothing.
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(base).origin });
+    await row(page, b.id).click({ button: "right" });
+    await menu.getByRole("menuitem", { name: /^Copy session ID/ }).click();
+    await page.locator(".sidebar-toast").getByText("Copied", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), b.id);
+    await expectShows(page, a.id);
+    console.log("PASS: the row menu copies the clicked row's session ID without opening it");
+
+    // A project's header opens its ⋯ menu the same way, and stays as it was.
+    const groupHeader = panel(page).locator(".session-tree-group").first();
+    const groupToggle = groupHeader.locator(".session-tree-group-toggle");
+    const wasExpanded = await groupToggle.getAttribute("aria-expanded");
+    await groupToggle.click({ button: "right" });
+    await page.getByRole("menuitem", { name: /^Archive all sessions/ }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("menu").waitFor({ state: "detached" });
+    assert.equal(await groupToggle.getAttribute("aria-expanded"), wasExpanded, "a right-click must not fold the project");
 
     // Each tab keeps its own session through a reload, and an explicit
     // ?session= wins over the other tab's memory. The original tab reloads
@@ -165,6 +217,10 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     await panel(page).locator('[data-row-key="footer-archived"] button').click();
     await link(page, b.id, "archive").waitFor();
     assert.equal(await link(page, b.id, "archive").getAttribute("href"), `?session=${b.id}`);
+    await panel(page).locator(".session-tree-archive-group").first().click({ button: "right" });
+    await page.getByRole("menuitem", { name: /^Restore all/ }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("menu").waitFor({ state: "detached" });
     tab = await newTab(() => link(page, b.id, "archive").click({ modifiers: ["ControlOrMeta"] }));
     await expectShows(tab, b.id, { archived: true });
     await tab.close();
@@ -233,6 +289,7 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     await context.tracing.stop({ path: join(artifacts, "session-navigation-trace.zip") }).catch(() => {});
     throw error;
   } finally {
+    await browserSession.detach().catch(() => {});
     await context.close();
   }
 }

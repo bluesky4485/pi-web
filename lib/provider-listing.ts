@@ -11,15 +11,21 @@
  * it from an id.
  */
 
+export const LLAMA_CPP_PROVIDER_ID = "llama.cpp";
+
 /** Credential kinds pi stores in `auth.json`. */
 export type ProviderCredentialType = "api_key" | "oauth";
 
 /** Auth status sources that mean "this key comes from models.json". */
 const CUSTOM_PROVIDER_SOURCES = new Set(["models_json_key", "models_json_command"]);
 
-/** Friendlier names for OAuth entries whose provider name is not self-explanatory. */
+/**
+ * Friendlier names for OAuth entries whose provider name is not self-explanatory.
+ * pi names openai-codex "OpenAI Codex (legacy)": Sign in with ChatGPT on the
+ * `openai` provider supersedes it, and both sign in with a ChatGPT account.
+ */
 const OAUTH_DISPLAY_NAMES: Record<string, string> = {
-  "openai-codex": "ChatGPT Plus/Pro",
+  "openai-codex": "ChatGPT Plus/Pro (legacy)",
   "github-copilot": "GitHub Copilot",
 };
 
@@ -34,9 +40,11 @@ export interface ProviderListingInput {
   /** Label of the OAuth method, e.g. "Anthropic (Claude Pro/Max)". */
   oauthName?: string;
   /** Result of `ModelRuntime.getProviderAuthStatus()`. */
-  status: { configured: boolean; source?: string };
+  status: { configured: boolean; source?: string; label?: string };
   /** Type of the credential stored for this provider, when there is one. */
   credentialType?: ProviderCredentialType;
+  /** True when its models.json entry sets an `apiKey`. */
+  hasModelsJsonKey?: boolean;
   modelCount: number;
 }
 
@@ -44,7 +52,20 @@ export interface ApiKeyProviderListing {
   id: string;
   displayName: string;
   configured: boolean;
+  /** Where the key comes from. Only a `stored` one is Pi Web's to remove. */
   source?: string;
+  /**
+   * What pi found in the server's environment for an `environment` source: the
+   * variable's name, or a phrase such as "AWS access keys". Never the value.
+   */
+  sourceLabel?: string;
+  /**
+   * True when auth.json holds an API key for this provider that does not
+   * resolve, e.g. a failing `!command` key: pi reports it as not configured,
+   * yet it owns the provider until removed (pi's `/login` shows "stored key did
+   * not resolve").
+   */
+  unresolved?: true;
   modelCount: number;
   /** True when the same provider can also be authenticated with OAuth. */
   supportsOAuth: boolean;
@@ -85,13 +106,24 @@ export function buildApiKeyProviderList(
   for (const provider of dedupeById(providers)) {
     if (!provider.hasApiKeyLogin) continue;
     if (provider.status.source && CUSTOM_PROVIDER_SOURCES.has(provider.status.source)) continue;
+    // pi reports a models.json key that names a variable as `environment`, set or not.
+    if (provider.hasModelsJsonKey && provider.status.source !== "stored") continue;
 
     const configured = provider.status.configured && provider.credentialType !== "oauth";
+    // pi reports a stored credential that does not resolve as `{ configured:
+    // false, source: "stored" }` (pi #12164).
+    const unresolved = !provider.status.configured
+      && provider.status.source === "stored"
+      && provider.credentialType === "api_key";
     result.push({
       id: provider.id,
       displayName: provider.name,
       configured,
       ...(configured && provider.status.source ? { source: provider.status.source } : {}),
+      ...(configured && provider.status.source === "environment" && provider.status.label
+        ? { sourceLabel: provider.status.label }
+        : {}),
+      ...(unresolved ? { unresolved: true as const } : {}),
       modelCount: provider.modelCount,
       supportsOAuth: provider.hasOAuth,
     });
@@ -115,4 +147,9 @@ export function buildOAuthProviderList(
     });
   }
   return result;
+}
+
+/** Whether an `environment` source's label names variables, as pi's `/login` tells it from a phrase. */
+export function isEnvironmentVariableLabel(label: string): boolean {
+  return /^[A-Z][A-Z0-9_]*(?:, [A-Z][A-Z0-9_]*)*$/.test(label);
 }

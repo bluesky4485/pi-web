@@ -1,5 +1,6 @@
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { ProviderUsageId } from "./provider-usage-ids";
+import { isRecord } from "./is-record";
 
 export { PROVIDER_USAGE_IDS, isProviderUsageId, type ProviderUsageId } from "./provider-usage-ids";
 
@@ -403,6 +404,8 @@ function normalizeKimiCoding(payload: Record<string, unknown>, capturedAt: numbe
 function windowLabel(seconds: number | undefined): string {
   if (!seconds || seconds <= 0) return "Limit";
   const minutes = Math.ceil(seconds / 60);
+  // From 28 days, the shortest month: Codex names a window that long monthly too.
+  if (minutes >= 40_320) return "Monthly";
   if (minutes >= 10_080) return "Weekly";
   if (minutes >= 60) return `${Math.round(minutes / 60)}h`;
   return `${minutes}m`;
@@ -411,10 +414,6 @@ function windowLabel(seconds: number | undefined): string {
 function bearerToken(value: string | null): string | undefined {
   const match = value?.match(/^Bearer\s+(.+)$/i);
   return match?.[1];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

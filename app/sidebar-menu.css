@@ -26,22 +26,11 @@
   color: var(--text);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.10);
   font-size: 12px;
-  animation: sidebar-menu-in 0.12s ease-out;
+  animation: motion-open-down var(--motion-open) var(--motion-ease);
 }
 
 .sidebar-menu:focus {
   outline: none;
-}
-
-@keyframes sidebar-menu-in {
-  from {
-    opacity: 0;
-    transform: translateY(-3px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .sidebar-menu-item {
@@ -78,7 +67,7 @@
 
 .sidebar-menu-item.is-danger,
 .sidebar-menu-item.is-danger .sidebar-menu-icon {
-  color: #ef4444;
+  color: var(--danger);
 }
 
 .sidebar-menu-item.is-danger:not([aria-disabled="true"]):hover,
@@ -98,6 +87,11 @@
 
 .sidebar-menu-item.is-checked .sidebar-menu-icon {
   color: var(--accent);
+}
+
+/* An outline's entry (a Markdown preview's contents). */
+.sidebar-menu-item.is-leveled {
+  padding-inline-start: calc(8px + var(--menu-item-level) * 12px);
 }
 
 .sidebar-menu-label {
@@ -185,7 +179,7 @@
 .sidebar-menu-secondary.is-danger:not([aria-disabled="true"]):hover,
 .sidebar-menu-secondary.is-danger:focus-visible {
   background: rgba(239, 68, 68, 0.08);
-  color: #ef4444;
+  color: var(--danger);
 }
 
 .sidebar-menu-secondary[aria-disabled="true"] {
@@ -499,6 +493,10 @@ html[data-keyboard-open] .sidebar-sheet {
   font-size: 15px;
 }
 
+.sidebar-sheet .sidebar-menu-item.is-leveled {
+  padding-inline-start: calc(16px + var(--menu-item-level) * 14px);
+}
+
 .sidebar-sheet .sidebar-menu-label.is-mono {
   font-size: 14px;
 }
@@ -627,6 +625,11 @@ html[data-keyboard-open] .sidebar-sheet {
 .sidebar-toast-message-tail {
   flex: none;
   white-space: pre;
+}
+
+/* No box of its own unless a toast wraps (the files' toast, sidebar.css). */
+.sidebar-toast-buttons {
+  display: contents;
 }
 
 .sidebar-toast-action {
@@ -770,7 +773,7 @@ html[data-keyboard-open] .sidebar-sheet {
 
 /* Force-removing a checkout discards its changes. */
 .sidebar-worktree-force {
-  border-color: #ef4444;
+  border-color: var(--danger);
   background: #ef4444;
   color: #fff;
   font-weight: 600;
@@ -799,7 +802,7 @@ html[data-keyboard-open] .sidebar-sheet {
 
 .sidebar-worktree-error {
   margin-top: 6px;
-  color: #ef4444;
+  color: var(--danger);
   font-size: 11px;
   line-height: 1.35;
   overflow-wrap: anywhere;
@@ -862,7 +865,7 @@ html[data-keyboard-open] .sidebar-sheet {
 
 /* Deleting cannot be undone: the red of a row's delete confirmation. */
 .sidebar-menu-question-confirm {
-  border-color: #ef4444;
+  border-color: var(--danger);
   background: #ef4444;
   color: #fff;
   font-weight: 600;

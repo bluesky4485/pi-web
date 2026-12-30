@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import { useI18n } from "@/hooks/useI18n";
 
 interface ImagePreviewProps {
@@ -44,6 +45,7 @@ export function ImagePreview({ src, alt = "", children, className, style }: Imag
     if (dialogRef.current?.open) dialogRef.current.close();
     setOpen(false);
   };
+  useBackToClose(open, closePreview);
 
   return (
     <>
@@ -89,7 +91,7 @@ export function ImagePreview({ src, alt = "", children, className, style }: Imag
           }}
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img className="image-preview-image" src={src} alt={alt} />
+          <img className="image-preview-image motion-open-dialog" src={src} alt={alt} />
           <button
             ref={closeButtonRef}
             type="button"
