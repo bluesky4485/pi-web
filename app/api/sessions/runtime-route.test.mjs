@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
 import test from "node:test";
 import { createJiti } from "jiti";
 
@@ -15,6 +14,7 @@ const { DELETE: deleteSession, GET: getSessionDetail, PATCH: renameSession } = a
 const { GET: getSessionList } = await jiti.import("./route.ts");
 const { GET: getRunningSessions } = await jiti.import("../agent/running/route.ts");
 const { GET: getSessionState } = await jiti.import("./[id]/state/route.ts");
+const { GET: getSessionContext } = await jiti.import("./[id]/context/route.ts");
 const {
   cacheSessionPath,
   invalidateSessionPathCache,
@@ -114,8 +114,10 @@ test("the running poll carries the sidebar state revision and deleting a session
   assert.equal(await revision(), 2);
 });
 
-test("session listing returns a gzip-compressed response when the client accepts it", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-web-list-gzip-"));
+// Next compresses responses itself and, from 16.4.6, drops a handler's own
+// Content-Encoding, so a body the handler gzips goes out gzipped twice (#1729).
+test("session listing leaves compression to Next when the client accepts gzip", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-web-list-encoding-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   invalidateSessionListCache();
@@ -127,7 +129,7 @@ test("session listing returns a gzip-compressed response when the client accepts
   });
 
   // The list carries at most 500 characters of each first message, so a few
-  // sessions make the body large enough to compress.
+  // sessions make the body larger than any compression threshold.
   const firstMessage = "compressible session content ".repeat(500);
   for (let index = 0; index < 4; index++) {
     const manager = SessionManager.create(dir);
@@ -141,9 +143,8 @@ test("session listing returns a gzip-compressed response when the client accepts
   }));
 
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get("Content-Encoding"), "gzip");
-  assert.match(response.headers.get("Vary") ?? "", /(?:^|,\s*)Accept-Encoding(?:\s*,|$)/i);
-  const payload = JSON.parse(gunzipSync(Buffer.from(await response.arrayBuffer())).toString("utf8"));
+  assert.equal(response.headers.get("Content-Encoding"), null);
+  const payload = await response.json();
   assert.equal(payload.sessions.length, 4);
   assert.equal(payload.sessions[0].firstMessage, firstMessage.slice(0, 500));
 });
@@ -280,7 +281,10 @@ test("live detail and state routes work without a persisted JSONL file", async (
   const sessionManager = {
     getHeader: () => ({ type: "session", id, cwd: "/tmp", timestamp }),
     getEntries: () => [entry],
+    getEntryCount: () => 1,
+    getEntry: (entryId) => (entryId === entry.id ? entry : undefined),
     getLeafId: () => entry.id,
+    getLeafEntry: () => entry,
     getTree: () => [],
     getSessionName: () => undefined,
     getSessionFile: () => `/tmp/pi-web-live-route-not-persisted-${process.pid}.jsonl`,
@@ -321,9 +325,82 @@ test("live detail and state routes work without a persisted JSONL file", async (
   });
 });
 
-test("session detail returns a gzip-compressed response when the client accepts it", async (t) => {
+test("context route pages down through a search hit on the branch, and answers none for one on another", async (t) => {
   const previousRegistry = globalThis.__piSessions;
-  const id = "live-route-gzip-test";
+  const id = "live-route-through-test";
+  const timestamp = "2026-12-23T01:02:03.000Z";
+  const entries = Array.from({ length: 1200 }, (_, i) => ({
+    type: "message",
+    id: `e${i}`,
+    parentId: i === 0 ? null : `e${i - 1}`,
+    timestamp,
+    message: i % 2 === 0
+      ? { role: "user", content: `prompt ${i}` }
+      : { role: "assistant", content: [{ type: "text", text: `answer ${i}` }] },
+  }));
+  entries.push({ type: "message", id: "elsewhere", parentId: "e3", timestamp, message: { role: "user", content: "another branch" } });
+  const sessionManager = {
+    getHeader: () => ({ type: "session", id, cwd: "/tmp", timestamp }),
+    getEntries: () => entries,
+    getEntryCount: () => entries.length,
+    getEntry: (entryId) => entries.find((entry) => entry.id === entryId),
+    getLeafId: () => "e1199",
+    getLeafEntry: () => entries[1199],
+    getSessionFile: () => `/tmp/pi-web-live-route-not-persisted-${process.pid}.jsonl`,
+  };
+  globalThis.__piSessions = new Map([[id, {
+    isAlive: () => true,
+    isRunning: () => false,
+    inner: { sessionManager },
+    sessionFile: sessionManager.getSessionFile(),
+    sessionId: id,
+    cwd: "/tmp",
+  }]]);
+  t.after(() => {
+    globalThis.__piSessions = previousRegistry;
+  });
+  const read = async (query) => {
+    const response = await getSessionContext(
+      new Request(`http://localhost/api/sessions/${id}/context?${query}`),
+      { params: Promise.resolve({ id }) },
+    );
+    assert.equal(response.status, 200);
+    return (await response.json()).context;
+  };
+
+  const page = await read("before=e1150&through=e4");
+  assert.ok(page.entryIds.includes("e4"));
+  assert.equal(page.entryIds.at(-1), "e1149");
+  assert.equal(page.messages.length, page.entryIds.length);
+  assert.equal(await read("before=e1150&through=elsewhere"), null);
+});
+
+test("session detail sends the first prompt as the title the list has, not whole", async (t) => {
+  const paste = `Summarize this log:\n${"2026-12-24 12:00:00 GET /api/sessions 200\n".repeat(2_000)}`;
+  const dir = await mkdtemp(join(tmpdir(), "pi-web-first-prompt-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const manager = SessionManager.create(dir, dir);
+  manager.appendMessage({ role: "user", content: [{ type: "text", text: paste }], timestamp: 1 });
+  manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "done" }], timestamp: 2 });
+  for (let turn = 0; turn < 3; turn += 1) {
+    manager.appendMessage({ role: "user", content: `question ${turn}`, timestamp: 3 + turn });
+  }
+  const id = manager.getSessionId();
+  cacheSessionPath(id, manager.getSessionFile());
+  t.after(() => invalidateSessionPathCache(id));
+
+  const response = await getSessionDetail(
+    new Request(`http://localhost/api/sessions/${id}?tail=2&tree=summary`),
+    { params: Promise.resolve({ id }) },
+  );
+  const text = await response.text();
+  assert.equal(JSON.parse(text).info.firstMessage, paste.slice(0, 500));
+  assert.ok(text.length < 5_000, `a page without the prompt took ${text.length} characters`);
+});
+
+test("session detail leaves compression to Next when the client accepts gzip", async (t) => {
+  const previousRegistry = globalThis.__piSessions;
+  const id = "live-route-encoding-test";
   const timestamp = "2026-09-05T00:00:00.000Z";
   const firstMessage = "large session detail content ".repeat(500);
   const entry = {
@@ -336,10 +413,13 @@ test("session detail returns a gzip-compressed response when the client accepts 
   const sessionManager = {
     getHeader: () => ({ type: "session", id, cwd: "/tmp", timestamp }),
     getEntries: () => [entry],
+    getEntryCount: () => 1,
+    getEntry: (entryId) => (entryId === entry.id ? entry : undefined),
     getLeafId: () => entry.id,
+    getLeafEntry: () => entry,
     getTree: () => [],
     getSessionName: () => undefined,
-    getSessionFile: () => `/tmp/pi-web-live-route-gzip-${process.pid}.jsonl`,
+    getSessionFile: () => `/tmp/pi-web-live-route-encoding-${process.pid}.jsonl`,
   };
   globalThis.__piSessions = new Map([[id, {
     isAlive: () => true,
@@ -361,7 +441,7 @@ test("session detail returns a gzip-compressed response when the client accepts 
   );
 
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get("Content-Encoding"), "gzip");
-  const payload = JSON.parse(gunzipSync(Buffer.from(await response.arrayBuffer())).toString("utf8"));
-  assert.equal(payload.info.firstMessage, firstMessage);
+  assert.equal(response.headers.get("Content-Encoding"), null);
+  const payload = await response.json();
+  assert.equal(payload.context.messages[0].content, firstMessage);
 });

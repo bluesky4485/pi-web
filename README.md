@@ -1,10 +1,12 @@
 # Pi Web
 
-[中文文档](./docs/README.zh-CN.md) | [日本語](./docs/README.ja.md) | [Русский](./docs/README.ru.md)
+[中文文档](./docs/README.zh-CN.md) | [繁體中文](./docs/README.zh-TW.md) | [日本語](./docs/README.ja.md) | [Русский](./docs/README.ru.md)
 
 Local browser UI for the [pi coding agent](https://github.com/earendil-works/pi). Pi Web uses the same local configuration and session files as pi, so you can browse and resume conversations, run agent turns, configure models and resources, and inspect project files from a browser.
 
 **This repository is the `pi-web-remote` fork**, published as **`@hzrshz/pi-web-remote`** and installed as the **`pi-web-remote`** command. It keeps what upstream [agegr/pi-web](https://github.com/agegr/pi-web) does and adds two things: one-command remote access through a Cloudflare quick tunnel or your Tailscale address ([Remote access](#remote-access)), and per-platform portable bundles that carry their own Node.js runtime ([Portable bundle](#portable-bundle-offline-install)).
+
+<a href="https://agegr.github.io/pi-web/"><img src="https://raw.githubusercontent.com/agegr/pi-web/main/docs/website.svg" height="56" alt="Pi Web website: agegr.github.io/pi-web"></a>
 
 **[Try the interactive demo →](https://agegr.github.io/pi-web/)** The real Pi Web UI runs entirely in your browser, with sample sessions, files and models. There is nothing to install; replies are pre-written and no model is called.
 
@@ -14,13 +16,26 @@ Local browser UI for the [pi coding agent](https://github.com/earendil-works/pi)
 
 - **Session workspace**: browse, resume, rename, export, and delete conversations grouped by project, with running state, context usage, cost, and compaction details.
 - **Two ways to branch**: **New session** creates an independent session file from an earlier message; **Edit from here** creates a branch inside the current session.
+- **Reference another session**: type `#` in the composer, choose a conversation, and include its bounded transcript as historical context in your message.
 - **Project file tools**: browse and upload files, inspect Git diffs, and preview source, Markdown, images, audio, PDFs, and DOCX files with automatic refresh.
 - **Git worktrees**: switch checkouts from the sidebar while keeping sessions from the same repository grouped together.
 - **Web-based configuration**: manage provider login and API keys, models, model tests, plugin packages, and skills without leaving Pi Web.
 - **One-command remote access**: `--remote` puts the UI behind a public HTTPS tunnel or your tailnet and prints a QR code to scan from a phone.
-- **English, Simplified Chinese, and Traditional Chinese UI**: Pi Web follows the browser language initially and provides a language switcher in the top bar.
+- **English, Simplified Chinese, Traditional Chinese, Korean, Russian, Arabic, and French UI**: Pi Web follows the browser language initially. Change it under Settings → General → Language.
 
 ## Quick Start
+
+### Desktop App
+
+| | Download | Requires |
+| --- | --- | --- |
+| **Mac** | [Apple silicon](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-arm64.zip) · [Intel](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-x64.zip) | macOS 13.5 or later |
+| **Windows** | [x64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-x64.zip) · [Arm64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-arm64.zip) | Windows 10 or 11 |
+
+- **Mac**: open the zip, drag **Pi Web** into Applications and open it. The first time, click **Open Anyway** in System Settings → Privacy & Security. See [Pi Web for Mac](./docs/macos-app.md).
+- **Windows**: extract the zip to a folder you keep (not Program Files) and run **Pi Web.exe**. If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**, once. See [Pi Web for Windows](./docs/windows-app.md).
+
+### From npm
 
 Pi Web requires Node.js 22.19.0 or newer. Check your version with `node --version`, then run:
 
@@ -28,9 +43,7 @@ Pi Web requires Node.js 22.19.0 or newer. Check your version with `node --versio
 npx @hzrshz/pi-web-remote@latest
 ```
 
-The CLI opens a browser after the server is ready. If it does not, open [http://127.0.0.1:30141](http://127.0.0.1:30141). Pi Web listens only on `127.0.0.1` by default.
-
-If no model provider is configured yet, open the **Models** panel to sign in or add an API key.
+If no browser opens, go to [http://127.0.0.1:30141](http://127.0.0.1:30141).
 
 To install the `pi-web-remote` command globally:
 
@@ -53,6 +66,8 @@ To update, run `pi-web-remote stop`, then `pi-web-remote update` (or run the sam
 
 `pi-web-remote update` updates a global npm install of this package only. It never installs anything under another name, so the upstream `@agegr/pi-web` package stays untouched.
 
+To switch to the upstream distribution (`@agegr/pi-web` / `pi-web`), install it separately; the two commands and run records do not share names.
+
 ### Portable bundle (offline install)
 
 Every [release](https://github.com/bluesky4485/pi-web/releases) also ships one self-contained bundle per platform. Each carries its own verified Node.js runtime and its production dependencies, so the machine it is copied to needs neither Node.js nor internet access:
@@ -67,8 +82,8 @@ Every [release](https://github.com/bluesky4485/pi-web/releases) also ships one s
 Unpack it anywhere and run the launcher in that folder — `./pi-web-remote`, or `pi-web-remote.cmd` on Windows. Nothing is written to the system, and the launcher always uses the bundled runtime instead of whatever Node.js the machine happens to have:
 
 ```bash
-tar -xzf pi-web-remote-v1.0.0-linux-x64.tar.gz
-cd pi-web-remote-v1.0.0-linux-x64
+tar -xzf pi-web-remote-v2.0.0-linux-x64.tar.gz
+cd pi-web-remote-v2.0.0-linux-x64
 ./pi-web-remote --remote
 ```
 
@@ -76,7 +91,7 @@ A bundle runs only on the platform it was packed for, because its `node_modules`
 
 ## Configuration
 
-For port and hostname, command-line options override the corresponding environment variables. Either `--no-open` or `PI_WEB_NO_OPEN=1` disables automatic browser opening. Run `pi-web-remote --help` (or `-h`) to print startup options and exit without starting the server. Unknown options exit with an error.
+Options of the `pi-web-remote` command. A command-line option overrides its environment variable. Either `--no-open` or `PI_WEB_NO_OPEN=1` disables automatic browser opening. Run `pi-web-remote --help` (or `-h`) to print startup options and exit without starting the server. Unknown options exit with an error.
 
 | Option or environment variable | Purpose | Default |
 | --- | --- | --- |
@@ -88,9 +103,12 @@ For port and hostname, command-line options override the corresponding environme
 | `PI_WEB_APP_NAME` | PWA manifest `name` and `short_name`; surrounding whitespace is trimmed, empty values use the default | `pi-web-remote` |
 | `PI_WEB_SKIP_VERSION_CHECK=1` | Disable Pi Web update checks | Unset |
 | `PI_WEB_ALLOWED_HOSTS` | Additional exact proxy or custom hostnames, comma-separated | Unset |
+| `PI_WEB_FRAME_ANCESTORS` | Origins allowed to embed Pi Web in an iframe, comma-separated | Same origin only |
+| `PI_WEB_WORKTREE_BASE_SUFFIX` | Suffix of the folder new worktrees are created in | `-worktrees` |
 | `PI_WEB_PASSWORD` | Enable browser password login; API clients may use Basic Auth with username `pi` | Authentication disabled |
 | `PI_WEB_IDLE_TIMEOUT_MS` | Session idle timeout in milliseconds, up to `2147483647`; `0` disables idle shutdown; invalid or out-of-range values use the default | `600000` (10 min) |
 | `PI_WEB_SHUTDOWN_DEADLINE_MS` | How long extensions get to handle `session_shutdown` before a closing session is disposed anyway, in milliseconds up to `2147483647`; `0`, invalid or out-of-range values use the default | `5000` (5 s) |
+| `PI_CODEMODE_MAX_WORKERS` | Codemode scripts running at once, across all sessions; each may use up to 256 MB | `8` |
 
 Set `PI_WEB_APP_NAME` before starting the server (for example, `PI_WEB_APP_NAME='Work Pi' pi-web-remote`). After changing it, restart the server to serve the new manifest; no rebuild is required. Updates to the name of an already installed PWA are managed by the browser and are not guaranteed to appear immediately. This does not change the page title or icons.
 
@@ -99,6 +117,7 @@ For example:
 ```bash
 pi-web-remote --help
 pi-web-remote -p 8080 -H 0.0.0.0 --no-open
+PI_WEB_APP_NAME='Work Pi' pi-web-remote
 ```
 
 ## Remote Access
@@ -185,17 +204,23 @@ The same release page also carries `.deb` (`cloudflared-linux-amd64.deb`, `cloud
 
 ### Exposing it manually instead
 
-Binding to a non-loopback address exposes an agent that can execute high-privilege actions. On a trusted LAN, require a long random password:
+Anyone who can reach Pi Web can run commands on your computer through the agent. In the desktop app, choose **Allow Access from Other Devices** in its menu and set a password. From npm, bind to a non-loopback address only with a long random password, and only on a network you trust:
 
 ```bash
 PI_WEB_PASSWORD='a-long-random-password' pi-web-remote --hostname 0.0.0.0
 ```
 
-Password authentication does not encrypt the connection. Do not expose Pi Web over plain HTTP to the internet; use HTTPS through a trusted reverse proxy or a trusted VPN. If a reverse proxy sends an external hostname, add that exact name to `PI_WEB_ALLOWED_HOSTS`. This allow-list does not change the address Pi Web binds to.
+The password does not encrypt the connection. Over the internet, use the desktop app's **Phone Access from Anywhere** (beta; [Mac](./docs/macos-app.md#phone-access-from-anywhere), [Windows](./docs/windows-app.md#phone-access-from-anywhere)), HTTPS through a reverse proxy, or a VPN; add the proxy's hostname to `PI_WEB_ALLOWED_HOSTS`.
+
+In a browser without shared workers (some on Android), many open chats, terminals or previews over plain HTTP make requests wait; see [Serving Pi Web over HTTP/2](./docs/http2.md).
+
+### Docker
+
+Each release publishes an image to `ghcr.io/agegr/pi-web`. See [Running Pi Web in Docker](./docs/docker.md).
 
 ### HTTP Proxy
 
-Server-side model and API requests honor the standard `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables.
+Model requests go through the proxy in `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
 
 On macOS or Linux:
 
@@ -217,63 +242,19 @@ npx @hzrshz/pi-web-remote@latest
 
 ## Notes
 
-- **Agent data**: Pi Web reads pi data from `~/.pi/agent` by default, including session files under `sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl`. Set `PI_CODING_AGENT_DIR` to use another pi agent directory.
-- **Filesystem access**: Pi Web must be able to read the agent data directory and the working directories recorded by its sessions. Run Pi Web in the same filesystem environment as pi when sharing existing sessions.
-- **Shared configuration**: the Models panel uses pi's model, settings, and credential storage, so changes are visible to both interfaces. An open session applies a saved edit of its model when you select the model again.
-- **File access boundary**: the file browser is limited to working directories selected in Pi Web and project or session roots it already knows about; it is not a general filesystem browser.
-- **Git worktrees**: see [Worktrees in Pi Web](./docs/worktrees.md) for switcher visibility, worktree creation, and removal behavior.
+- **Shared with pi**: Pi Web uses pi's `~/.pi/agent` (or `PI_CODING_AGENT_DIR`), so sessions, models, settings and sign-ins are the same in both. To share sessions, run Pi Web where pi runs: the same machine, container or WSL.
+- **File access**: the file browser shows only the project folders Pi Web knows about, not the whole disk.
+- **Git worktrees**: see [Worktrees in Pi Web](./docs/worktrees.md).
+- **Web cards for extensions**: a pi extension can draw its tool calls and commands as cards in the chat or a side tab, and keeps its TUI in the pi CLI. Try the two examples, then start a new session; it tells you what to run:
 
-### Downstream Session Context Menu
+  ```bash
+  pi install npm:@agegr/pi-ask-user
+  pi install npm:@agegr/pi-tic-tac-toe
+  ```
 
-Electron wrappers and other downstream integrations can provide a session-row
-context menu without patching `SessionSidebar`. Listen for the cancelable
-`pi-web:session-row-contextmenu` browser event and call `preventDefault()`
-synchronously when the integration will handle it:
-
-```js
-window.addEventListener("pi-web:session-row-contextmenu", (event) => {
-  event.preventDefault();
-  const { id, path, cwd, name, clientX, clientY, refresh } = event.detail;
-
-  void openSessionMenu({ id, path, cwd, name, clientX, clientY }).then((changed) => {
-    if (changed) refresh();
-  });
-});
-```
-
-The detail object contains `id`, `path`, `cwd`, optional `name`, pointer
-coordinates, and a `refresh()` callback for actions that change the session
-list. If no listener cancels the extension event, Pi Web opens its built-in
-session menu (pin, rename, fork, mark read or unread, archive, open in new
-tab, delete) at the pointer instead of the browser's native context menu.
-The row's `⋯` button always opens the built-in menu and does not dispatch the
-event. Sessions not yet saved to disk get no built-in menu, so the native one
-still appears for them. This hook is browser-side and independent of Pi agent
-extensions.
-
-### Extension Session Liveness
-
-Server-side Pi extensions with detached work can prevent automatic idle
-session eviction through the versioned global registry:
-
-```js
-const liveness = globalThis[Symbol.for("@agegr/pi-web/session-liveness/v1")];
-const release = liveness?.version === 1
-  ? liveness.register({
-      name: "my-extension",
-      sessionId,
-      sessionFile: sessionFile || undefined,
-      isActive: () => detachedJobs.size > 0,
-    })
-  : () => {};
-```
-
-Register once per active extension session and call the returned idempotent
-`release` function on session shutdown, replacement, or reload. `isActive`
-must be synchronous, cheap, and scoped to the supplied exact session id or
-file. Provider errors fail safe by preserving that session. This lease only
-affects automatic idle eviction; explicit shutdown and Stop fallback cleanup
-still take precedence.
+  `/ask-user-demo` has the agent ask you multiple-choice questions in a card; `/tic-tac-toe` opens a board you play against the agent. Writing your own: [Integration Hooks](./docs/integrations.md#web-cards-for-extension-tools-and-commands).
+- **pi plugins**: plugins written for the pi CLI work as they are. How to install them, where they show up, and what differs from the terminal: [Using pi Plugins in Pi Web](./docs/extensions.md).
+- **Integration hooks**: apps that embed Pi Web can replace the session row's context menu, and server-side pi extensions can keep a session from idle shutdown; see [Integration Hooks](./docs/integrations.md).
 
 The registry key keeps upstream's `@agegr/pi-web` spelling on purpose: it is a
 protocol identifier shared with extensions written for upstream, not this
@@ -294,7 +275,7 @@ node_modules/.bin/tsc --noEmit
 npm run lint
 ```
 
-Do not run `next build` or `npm run build` during normal development. It writes to `.next/` and can interfere with the development server; leave builds for release work.
+`npm run build` replaces the production build in `.next/`. Do not run it in a checkout whose `npm start` server is running.
 
 Before starting on a feature, read [Contributing](./CONTRIBUTING.md) for what is in scope and the pull request checklist.
 
@@ -310,11 +291,12 @@ lib/             Session, agent, model, file, Git, and security logic
 public/          Static assets and PWA files
 bin/             npm CLI entrypoint and launch option parsing
 scripts/         Portable bundle build and check scripts
+packaging/       Desktop apps for macOS and Windows (built by upstream)
 docs/            Focused user and contributor guides
 demo/            Static browser demo published to GitHub Pages (see demo/README.md)
 ```
 
-See [AGENTS.md](./AGENTS.md) for the architecture notes and detailed file map.
+See [AGENTS.md](./AGENTS.md) for the development notes and the topic notes in `docs/agents/`.
 
 ## License
 

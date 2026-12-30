@@ -7,6 +7,8 @@ One tag produces both artifacts of a release, and CI builds them:
 
 There is no npm token in this repository and no release script to run: pushing `v<version>` is the release. The only publish that ever happened by hand was the first one (`v1.0.0`), because a trusted publisher can only be registered on a package that already exists.
 
+This fork also carries upstream's desktop, Docker and site sources, but their release workflows (`.github/workflows/{publish,macos-app,windows-app,site-pages}.yml`) are guarded by `github.repository == 'agegr/pi-web'`: pushing a `v*` tag here skips them, so this fork never publishes `@agegr/pi-web`, a GHCR image, desktop apps or the upstream site. Do not remove those guards.
+
 Use this checklist from a clean `main` checkout.
 
 ## 1. Preflight
@@ -17,6 +19,9 @@ git status --short --branch
 git log --oneline --decorate -5
 git rev-list --left-right --count main...origin/main
 gh auth status
+node -e "const p=require('./package.json'); console.log(p.version)"
+gh run list --branch main --workflow ci.yml --limit 1
+npm ci
 npm test
 node_modules/.bin/tsc --noEmit
 npm run lint
@@ -25,9 +30,9 @@ npm run lint
 Expected:
 
 - `git status` is clean, or only contains changes you intentionally plan to release.
-- `main` and `origin/main` are aligned (`0	0`).
+- `main` and `origin/main` are aligned (`0	0`), and every commit meant for this release is on `origin/main`.
 - GitHub is authenticated as an account that can push to this repository.
-- All three checks pass. CI runs a production build but no tests, so a red test here is never caught later.
+- CI on the commit you are releasing passed (lint, tsc, `npm test` and e2e), and the local checks above pass too. The publish workflow only builds the package and checks the tarball; it does not lint or test.
 
 No `npm whoami` is needed: the registry authenticates the workflow, not your machine.
 

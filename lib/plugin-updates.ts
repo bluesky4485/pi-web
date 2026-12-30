@@ -11,7 +11,10 @@ import { gt, maxSatisfying, rcompare, valid, validRange } from "semver";
 import type { PluginScope, PluginUpdateResult } from "@/lib/api-types";
 import { nodeCliInvocation } from "./node-cli";
 import { parseNpmSource } from "./npm-source";
+import { isPiOffline } from "./pi-offline";
+import { sanitizeProjectCommandEnvironment } from "./project-command-env";
 import { getProjectTrustStatus } from "./project-trust";
+import { errorMessage } from "./errors";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,30 +36,32 @@ type CheckOptions = {
   runCommand?: CommandRunner;
 };
 
-function toPluginScope(scope: ConfiguredPackage["scope"]): PluginScope {
+/** `project` stays `project`; anything else is a global package. */
+export function toPluginScope(scope: unknown): PluginScope {
   return scope === "project" ? "project" : "global";
 }
 
-function hasGitRef(source: string): boolean {
+/** The ref a git source is pinned to, after the first `@` of its path as pi reads it: it may hold a `/`. */
+export function gitSourceRef(source: string): string | undefined {
   const value = source.startsWith("git:") ? source.slice(4).trim() : source.trim();
-  const scpPath = value.match(/^git@[^:]+:(.+)$/)?.[1];
-  if (scpPath) return scpPath.includes("@");
-  if (value.includes("://")) {
+  let path = value.match(/^git@[^:]+:(.+)$/)?.[1];
+  if (path === undefined && value.includes("://")) {
     try {
-      return new URL(value).pathname.replace(/^\/+/, "").includes("@");
+      path = new URL(value).pathname;
     } catch {
-      return false;
+      return undefined;
     }
   }
-  const slash = value.indexOf("/");
-  return slash >= 0 && value.slice(slash + 1).includes("@");
+  path ??= value.slice(value.indexOf("/") + 1);
+  const at = path.indexOf("@");
+  return at < 0 ? undefined : path.slice(at + 1) || undefined;
 }
 
 export function isPluginSourceCheckable(source: string): boolean {
   const npm = parseNpmSource(source);
   if (npm) return valid(npm.version ?? "") === null;
   if (source.startsWith("git:") || /^(https?|ssh|git):\/\//i.test(source)) {
-    return !hasGitRef(source);
+    return gitSourceRef(source) === undefined;
   }
   return false;
 }
@@ -77,6 +82,19 @@ function result(
   };
 }
 
+/**
+ * The environment of an update check's `npm view` / `git` child: the host's
+ * without `PORT`, `NODE_ENV`, `NEXT_*` and `PI_WEB_PASSWORD` (ADR 0001). npm
+ * runs in the project folder and reads its `.npmrc`, which expands `${VAR}`
+ * from this environment into the registry it names, auth tokens included.
+ */
+export function updateCheckEnvironment(
+  overrides?: NodeJS.ProcessEnv,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return sanitizeProjectCommandEnvironment(overrides ? { ...base, ...overrides } : base);
+}
+
 async function runCommand(
   command: string,
   args: string[],
@@ -87,7 +105,7 @@ async function runCommand(
   const invocation = command === "npm" ? nodeCliInvocation("npm", args) : { command, args };
   const { stdout } = await execFileAsync(invocation.command, invocation.args, {
     cwd: options.cwd,
-    env: options.env ? { ...process.env, ...options.env } : process.env,
+    env: updateCheckEnvironment(options.env),
     encoding: "utf8",
     timeout: 10_000,
   });
@@ -163,10 +181,6 @@ async function checkGitPackage(
   return result(pkg, local === remote ? "up-to-date" : "update-available");
 }
 
-function isOffline(): boolean {
-  return /^(1|true|yes)$/i.test(process.env.PI_OFFLINE ?? "");
-}
-
 export async function checkPluginUpdates(
   cwd: string,
   filter?: { source?: string; scope?: PluginScope },
@@ -194,15 +208,15 @@ export async function checkPluginUpdates(
     if (!isPluginSourceCheckable(pkg.source)) {
       return result(pkg, "unsupported", "Pinned or local packages cannot be checked automatically.");
     }
-    if (isOffline()) {
-      return result(pkg, "error", "Update checks are disabled while PI_OFFLINE=1.");
+    if (isPiOffline()) {
+      return result(pkg, "error", "Update checks are disabled while PI_OFFLINE is set.");
     }
     try {
       return parseNpmSource(pkg.source)
         ? await checkNpmPackage(pkg, cwd, npmCommand, runner)
         : await checkGitPackage(pkg, runner);
     } catch (error) {
-      return result(pkg, "error", error instanceof Error ? error.message : String(error));
+      return result(pkg, "error", errorMessage(error));
     }
   }));
 }

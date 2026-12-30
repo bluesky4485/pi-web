@@ -1,35 +1,56 @@
-// Types mirrored from pi-mono coding-agent session-manager
+// Session file entries are pi's own (the SDK's session-manager types): what `SessionManager`
+// reads and writes, raw. The message and content types below are pi-web's display shape, the
+// one the page renders after normalizeToolCalls() converts a raw message: tool calls by
+// `toolCallId` / `toolName` / `input`; an image in pi's inline shape or a `source` pi-web built.
+export type {
+  BranchSummaryEntry,
+  CompactionEntry,
+  ContextEditEntry,
+  CustomEntry,
+  CustomMessageEntry,
+  FileEntry,
+  ModelChangeEntry,
+  SessionEntry,
+  SessionEntryBase,
+  SessionHeader,
+  SessionInfoEntry,
+  SessionMessageEntry,
+  ThinkingLevelChangeEntry,
+} from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
-export interface SessionHeader {
-  type: "session";
-  version?: number;
-  id: string;
-  timestamp: string;
-  cwd: string;
-  parentSession?: string;
-}
-
-export interface SessionEntryBase {
-  type: string;
-  id: string;
-  parentId: string | null;
-  timestamp: string;
-}
+/** pi's package root does not export these two entry types; the union holds them. */
+export type LabelEntry = Extract<SessionEntry, { type: "label" }>;
+export type UsageEntry = Extract<SessionEntry, { type: "usage" }>;
 
 export interface TextContent {
   type: "text";
   text: string;
 }
 
-export interface ImageContent {
+/** An image as pi stores it (pi-ai's `ImageContent`): inline base64 data and its MIME type. */
+export interface InlineImageContent {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+/**
+ * A user or tool image deferred to a URL in history, or the page's own copy of a sent prompt.
+ */
+export interface SourceImageContent {
   type: "image";
   source: {
     type: "base64" | "url";
     media_type?: string;
     data?: string;
     url?: string;
+    /** A deferred upload's size in bytes, so it still matches the inline image of the prompt it was sent as. */
+    uploadBytes?: number;
   };
 }
+
+export type ImageContent = InlineImageContent | SourceImageContent;
 
 export interface ThinkingContent {
   type: "thinking";
@@ -113,28 +134,13 @@ export interface BashExecutionMessage {
   cancelled?: boolean;
   truncated?: boolean;
   fullOutputPath?: string;
+  /** Why a truncated output could not be saved to a temp file (pi 1.6.1). */
+  fullOutputError?: string;
   excludeFromContext?: boolean;
   timestamp?: number;
 }
 
 export type AgentMessage = UserMessage | AssistantMessage | ToolResultMessage | CustomMessage | BashExecutionMessage;
-
-/**
- * Prompt and tool loadout carried by the session transcript (Pi >= 0.86). The
- * leading one holds the base prompt; later ones patch `sections` by name and
- * list tool changes. Never a chat message: the UI hides it everywhere.
- */
-export interface SystemMessage {
-  role: "system";
-  content: string | TextContent[];
-  sections?: Record<string, string | null>;
-  toolsAdded?: unknown[];
-  toolsRemoved?: Array<{ name: string }>;
-  timestamp?: number;
-}
-
-/** Any message a `message` entry can store, including transcript system messages. */
-export type SessionMessage = AgentMessage | SystemMessage;
 
 export type ExtensionUiRequest =
   | {
@@ -198,12 +204,6 @@ export type ExtensionUiRequest =
   | {
       type: "extension_ui_request";
       id: string;
-      method: "setTitle";
-      title: string;
-    }
-  | {
-      type: "extension_ui_request";
-      id: string;
       method: "set_editor_text";
       text: string;
     }
@@ -213,7 +213,35 @@ export type ExtensionUiRequest =
       method: "custom";
       lines: string[];
       closed?: boolean;
+      /**
+       * pi-web's own: no run waits for this one, so messages go to the agent beside it. A command
+       * opened it for itself, or it is an overlay that leaves the keys to the editor.
+       */
+      besideRun?: true;
+      /**
+       * pi-web's own: the extension asked for the whole terminal (an overlay `"100%"` wide and
+       * `"100%"` tall at most), so the page gives the panel the whole chat area and reports its
+       * rows as well as its columns (`extension_ui_resize`).
+       */
+      fullscreen?: true;
+      /**
+       * pi-web's own: a web card answers this request (ADR 0008), and `lines` are its fallback.
+       * A tool call's card, or the card a command's `custom()` named: its placement and the
+       * JSON its `props()` returned at this render.
+       */
+      webCard?: WebCardOnRequest;
     };
+
+/** A call another tool made while it ran (`ctx.executeTool()`, a codemode script's). */
+export type NestedToolCall = { name: string; args: unknown };
+
+export type WebCardOnRequest =
+  /** `nestedTool`: the call has no tool card of its own in the page, so what it is comes along. */
+  | { toolCallId: string; nestedTool?: NestedToolCall }
+  | { placement: "float" | "panel"; props?: unknown };
+
+/** The open request a tool call's web card answers. */
+export type WebCardWait = { requestId: string; nestedTool?: NestedToolCall };
 
 export type BlockingExtensionUiRequest = Extract<
   ExtensionUiRequest,
@@ -236,102 +264,6 @@ export interface ExtensionWidgetItem {
   placement: "aboveEditor" | "belowEditor";
 }
 
-export interface SessionMessageEntry extends SessionEntryBase {
-  type: "message";
-  message: SessionMessage;
-}
-
-export interface ThinkingLevelChangeEntry extends SessionEntryBase {
-  type: "thinking_level_change";
-  thinkingLevel: string;
-}
-
-export interface ModelChangeEntry extends SessionEntryBase {
-  type: "model_change";
-  provider: string;
-  modelId: string;
-}
-
-/** Model usage outside the conversation, such as prompt-cache warming (`kind: "cache_warm"`). */
-export interface UsageEntry extends SessionEntryBase {
-  type: "usage";
-  kind: string;
-  provider: string;
-  model: string;
-  usage: AgentUsage;
-  note?: string;
-}
-
-export interface CompactionEntry extends SessionEntryBase {
-  type: "compaction";
-  summary: string;
-  firstKeptEntryId: string;
-  tokensBefore: number;
-  details?: unknown;
-  fromHook?: boolean;
-  usage?: AgentUsage;
-}
-
-export interface BranchSummaryEntry extends SessionEntryBase {
-  type: "branch_summary";
-  fromId: string;
-  summary: string;
-  details?: unknown;
-  fromHook?: boolean;
-  usage?: AgentUsage;
-}
-
-export interface CustomEntry extends SessionEntryBase {
-  type: "custom";
-  customType: string;
-  data?: unknown;
-}
-
-export interface CustomMessageEntry extends SessionEntryBase {
-  type: "custom_message";
-  customType: string;
-  content: string | (TextContent | ImageContent)[];
-  details?: unknown;
-  display: boolean;
-}
-
-export interface LabelEntry extends SessionEntryBase {
-  type: "label";
-  targetId: string;
-  label: string | undefined;
-}
-
-export interface SessionInfoEntry extends SessionEntryBase {
-  type: "session_info";
-  name?: string;
-}
-
-/**
- * Append-only edit of an earlier entry's model context. Raw history, usage
- * and the UI are unaffected: `replacement: null` omits the target from future
- * provider requests, a value replaces only its content.
- */
-export interface ContextEditEntry extends SessionEntryBase {
-  type: "context_edit";
-  targetId: string;
-  replacement: { content: unknown } | null;
-}
-
-export type SessionEntry =
-  | SessionMessageEntry
-  | ThinkingLevelChangeEntry
-  | ModelChangeEntry
-  | UsageEntry
-  | CompactionEntry
-  | BranchSummaryEntry
-  | CustomEntry
-  | CustomMessageEntry
-  | ContextEditEntry
-  | LabelEntry
-  | SessionInfoEntry;
-
-export type FileEntry = SessionHeader | SessionEntry;
-
 export interface BranchPreview {
   role?: "user" | "assistant";
   text: string;
@@ -351,6 +283,8 @@ export interface SessionTreeNode {
   children: SessionTreeNode[];
   label?: string;
   compressedEntryIds?: string[];
+  /** A summary tree's count of folded entries, when `compressedEntryIds` keeps only those a reader needs. */
+  compressedCount?: number;
   branchPreview?: BranchPreview;
 }
 
@@ -365,9 +299,9 @@ export interface SessionInfo {
   firstMessage: string;
   /** True while the sidebar has only header/stat metadata for this session. */
   detailsPending?: boolean;
-  parentSessionId?: string; // source session for a fork, or parent session for a subagent
+  parentSessionId?: string; // source session for a fork, or parent session for a subagent or side chat
   /** How this session relates to another session. Forks remain top-level in the
-   *  UI; only subagent relations form a visible parent/child tree. */
+   *  UI; subagent and side relations form a visible parent/child tree. */
   relation?:
     | { kind: "fork"; originSessionId?: string }
     | {
@@ -376,7 +310,8 @@ export interface SessionInfo {
         profile: string;
         description: string;
         status: SubagentSessionStatus;
-      };
+      }
+    | { kind: "side"; parentSessionId: string };
   /** Main repo root shared by all worktrees of this cwd (cwd itself for non-git dirs).
    *  Always set by the server; optional because the client builds transient
    *  SessionInfo objects before the first refresh. Fall back to cwd. */

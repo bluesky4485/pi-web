@@ -1,11 +1,16 @@
 import {
   createAgentSessionServices,
   getAgentDir,
+  SettingsManager,
   type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { rememberProviderModels } from "./deferred-provider-models";
 import { serializeByKey } from "./key-serializer";
+import { llamaCppExtension } from "./pi-sdk-internals";
+import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 
 /**
  * ModelRuntime that also includes providers registered by extensions (an
@@ -22,9 +27,92 @@ import { serializeByKey } from "./key-serializer";
  */
 export async function createModelRuntimeWithExtensions(): Promise<ModelRuntime> {
   const agentDir = getAgentDir();
-  const services = await createAgentSessionServices({ cwd: agentDir, agentDir });
+  const services = await createAgentSessionServices({
+    cwd: agentDir,
+    agentDir,
+    resourceLoaderOptions: {
+      extensionFactories: [llamaCppExtension],
+      // Only ModelRuntime is needed here; skip scanning skills/prompts/themes/context files.
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
+  });
   await rememberProviderModels(services.modelRuntime);
   return services.modelRuntime;
+}
+
+/**
+ * Build a SettingsManager for `cwd` honoring project trust, without loading
+ * extensions or scanning skills/prompts/themes. Trusted by the folder's
+ * decision, as a session's settings are (`startRpcSession()`).
+ */
+export function createSettingsManagerForCwd(cwd: string, agentDir = getAgentDir()): SettingsManager {
+  return SettingsManager.create(cwd, agentDir, { projectTrusted: getProjectTrustStatus(cwd, agentDir).trusted });
+}
+
+/**
+ * Whether `cwd` is trusted and declares project-local extensions or packages
+ * that require a per-cwd extension load instead of reusing the shared runtime.
+ */
+export function hasProjectExtensionOverrides(cwd: string, settingsManager: SettingsManager): boolean {
+  if (!cwd || !settingsManager.isProjectTrusted()) return false;
+  const project = settingsManager.getProjectSettings();
+  return Boolean(
+    (project.extensions && project.extensions.length > 0)
+    || (project.packages && project.packages.length > 0)
+    || existsSync(join(cwd, ".pi", "extensions")),
+  );
+}
+
+/**
+ * Return the extension-loaded ModelRuntime for `cwd`.
+ *
+ * Folders without trusted project extensions/packages reuse the process-shared
+ * runtime (`getModelRuntimeWithExtensions()`), which refreshes `models.json`,
+ * `auth.json`, and `models-store.json` offline without re-importing extensions
+ * or clearing the SDK's single-cwd extension cache across folders.
+ */
+export async function getModelRuntimeForCwd(
+  cwd: string,
+  settingsManager: SettingsManager,
+  agentDir = getAgentDir(),
+): Promise<ModelRuntime> {
+  if (!hasProjectExtensionOverrides(cwd, settingsManager)) {
+    return getModelRuntimeWithExtensions();
+  }
+  const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
+  const services = await createAgentSessionServices({
+    cwd,
+    agentDir,
+    settingsManager,
+    resourceLoaderOptions: {
+      extensionFactories: [llamaCppExtension],
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
+    ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
+  });
+  await rememberProviderModels(services.modelRuntime);
+  return services.modelRuntime;
+}
+
+/**
+ * The options pi's TUI passes to `ModelRuntime.login()`. Sign in with ChatGPT
+ * (the `openai` provider's OAuth) refuses to start without this installation's
+ * device ID; pi creates it on first use and keeps it as `deviceId` in the
+ * global settings.json, so the TUI and Pi Web sign in as the same host.
+ * `flush()` waits for that first write.
+ */
+export function createLoginOptions(agentDir = getAgentDir()) {
+  const settingsManager = SettingsManager.create(agentDir, agentDir);
+  return {
+    options: { getDeviceId: () => settingsManager.getOrCreateDeviceId() },
+    flush: () => settingsManager.flush(),
+  };
 }
 
 interface SharedModelRuntime {
@@ -42,8 +130,10 @@ declare global {
 
 // Pi Web's own plugin changes and reloads invalidate the entry, so the TTL is
 // only a backstop for changes made outside Pi Web: `pi install` from a
-// terminal, an edited extension file.
-const SHARED_MODEL_RUNTIME_TTL_MS = 10 * 60_000;
+// terminal, an edited extension file. A build blocks the event loop while it
+// imports (13 s with 11 extensions, #1465), so this stays rare; `/reload` applies
+// such a change at once.
+const SHARED_MODEL_RUNTIME_TTL_MS = 60 * 60_000;
 const REFRESH_QUEUE_KEY: symbol = Symbol.for("pi-web:shared-model-runtime-refresh");
 
 /**

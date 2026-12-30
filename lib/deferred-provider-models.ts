@@ -1,3 +1,4 @@
+import { LLAMA_CPP_PROVIDER_ID } from "./provider-listing";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { invalidateModelsCache } from "./models-cache";
@@ -6,7 +7,7 @@ import { resolveVisibleModels, selectInitialModelScope, type InitialModelScopeOp
 type RuntimeModel = Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number];
 
 /**
- * Models of every provider seen in any ModelRuntime of this process, by provider.
+ * Extension provider and virtual models seen in any ModelRuntime of this process, by provider.
  *
  * pi-web builds a runtime per `/api/models` load, and the Models panel's routes share one that
  * `lib/model-runtime.ts` builds again after a plugin change, a reload or its expiry. Some
@@ -18,6 +19,7 @@ type RuntimeModel = Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number];
  */
 declare global {
   var __piWebProviderModelCatalog: Map<string, RuntimeModel[]> | undefined;
+  var __piWebProviderNameCatalog: Map<string, string> | undefined;
 }
 
 function catalog(): Map<string, RuntimeModel[]> {
@@ -25,11 +27,48 @@ function catalog(): Map<string, RuntimeModel[]> {
   return globalThis.__piWebProviderModelCatalog;
 }
 
-/** Record what a runtime offers, so later runtimes can show a provider they have not registered yet. */
+/** Matches the SDK's VIRTUAL_MODEL_API, the only model api a virtual model uses. */
+const VIRTUAL_MODEL_API = "pi-virtual";
+
+/** Record extension providers and virtual models for runtimes that have not registered them yet. */
 export async function rememberProviderModels(runtime: ModelRuntime): Promise<void> {
+  const extensionProviders = new Set(runtime.getRegisteredProviderIds());
+  const available = await runtime.getAvailable();
+  // getModel()/getPhysicalModel() rebuild a provider's model array on every
+  // call, so asking once per available model cost ~0.5 s for ~260 models on
+  // every /api/models load. Index each provider's catalog once instead, after
+  // availability resolved so a concurrent refresh still wins (see the
+  // physical-model-removed test).
+  const catalogs = new Map<string, Map<string, RuntimeModel>>();
+  const catalogOf = (providerId: string): Map<string, RuntimeModel> => {
+    let models = catalogs.get(providerId);
+    if (!models) {
+      models = new Map();
+      for (const model of runtime.getModels(providerId)) {
+        if (model.provider === providerId) models.set(model.id, model);
+      }
+      catalogs.set(providerId, models);
+    }
+    return models;
+  };
   const byProvider = new Map<string, RuntimeModel[]>();
-  for (const model of await runtime.getAvailable()) {
-    byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
+  for (const model of available) {
+    // The built-in registers at resource load. Its router may now be empty,
+    // or the project may disable builtin:llama.cpp. Always use its live list.
+    if (model.provider === LLAMA_CPP_PROVIDER_ID) continue;
+    // Only current virtual models qualify without a provider registration.
+    // A concurrent refresh may have removed a physical model while availability loaded.
+    if (!extensionProviders.has(model.provider)) {
+      const known = catalogOf(model.provider).get(model.id);
+      if (!known || known.api !== VIRTUAL_MODEL_API) continue;
+    }
+    const models = byProvider.get(model.provider);
+    if (models) models.push(model);
+    else byProvider.set(model.provider, [model]);
+  }
+  globalThis.__piWebProviderNameCatalog ??= new Map();
+  for (const provider of runtime.getProviders?.() ?? []) {
+    if (byProvider.has(provider.id) && provider.name.trim()) globalThis.__piWebProviderNameCatalog.set(provider.id, provider.name.trim());
   }
   const added = [...byProvider.keys()].some((provider) => !catalog().has(provider));
   for (const [provider, models] of byProvider) catalog().set(provider, models);
@@ -45,6 +84,13 @@ export async function rememberProviderModels(runtime: ModelRuntime): Promise<voi
 export function deferredProviderModels(runtime: ModelRuntime): RuntimeModel[] {
   const registered = new Set(runtime.getModels().map((model) => model.provider));
   return [...catalog()].flatMap(([provider, models]) => (registered.has(provider) ? [] : models));
+}
+
+/** Display names by provider id: this runtime's, then a deferred provider's remembered one, so its heading does not flip to the id. */
+export function providerDisplayNames(runtime: ModelRuntime): Map<string, string> {
+  const names = new Map(globalThis.__piWebProviderNameCatalog ?? []);
+  for (const provider of runtime.getProviders()) names.set(provider.id, provider.name.trim() || provider.id);
+  return names;
 }
 
 /** The runtime as a model listing should see it: its own available models plus deferred ones. */
@@ -87,8 +133,7 @@ export async function findDeferredStartupModel(
   try {
     selected = selectInitialModelScope(await resolveVisibleModels(withDeferredProviderModels(runtime), enabledModels), options);
   } catch {
-    // A requested model out of scope, or an entry ambiguous only once deferred models count
-    // (a bare id two providers share).
+    // A requested model out of scope.
     return undefined;
   }
   const model = selected.model && findDeferredModel(runtime, selected.model.provider, selected.model.id);

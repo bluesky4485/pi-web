@@ -1,6 +1,8 @@
 "use strict";
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
+const { isIPv6 } = require("node:net");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
 const { parseArgs } = require("util");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { BIN_NAME } = require("./app-identity");
@@ -31,6 +33,13 @@ function normalizeRemoteMode(value) {
 
 function isEnabled(value) {
   return typeof value === "string" && TRUE_VALUES.has(value.trim().toLowerCase());
+}
+
+// URL brackets aren't part of the address passed to server.listen().
+function normalizeHostname(hostname) {
+  if (!hostname.startsWith("[") || !hostname.endsWith("]")) return hostname;
+  const address = hostname.slice(1, -1);
+  return isIPv6(address) ? address : hostname;
 }
 
 function normalizePort(value) {
@@ -85,6 +94,7 @@ Environment:
   PI_WEB_APP_NAME            PWA manifest name (trimmed; default ${BIN_NAME})
   PI_WEB_PASSWORD            Enable browser password login and API Basic Auth
   PI_WEB_ALLOWED_HOSTS       Extra exact proxy/custom hostnames, comma-separated
+  PI_WEB_FRAME_ANCESTORS     Other origins allowed to embed Pi Web in an iframe, comma-separated
   PI_WEB_SKIP_VERSION_CHECK  Set to 1 to disable Pi Web update checks
   PI_WEB_IDLE_TIMEOUT_MS     Session idle timeout in ms (0 disables; default 600000)
   PI_WEB_SHUTDOWN_DEADLINE_MS  Shutdown wait for extensions in ms (default 5000)
@@ -161,7 +171,7 @@ function parseLaunchOptions(args = process.argv.slice(2), env = process.env) {
   return {
     help: false,
     port: normalizePort(values.port ?? env.PORT ?? "30141"),
-    hostname: values.hostname ?? env.PI_WEB_HOSTNAME ?? "127.0.0.1",
+    hostname: normalizeHostname(values.hostname ?? env.PI_WEB_HOSTNAME ?? "127.0.0.1"),
     remote: values.remote,
     openBrowser: !values["no-open"] && !isEnabled(env.PI_WEB_NO_OPEN),
   };

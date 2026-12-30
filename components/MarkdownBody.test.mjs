@@ -10,7 +10,10 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { MarkdownBody } = await jiti.import("./MarkdownBody.tsx");
-const { normalizeDisplayMath, markdownPreviewRemarkPlugins, markdownPreviewRehypePlugins } = await jiti.import("../lib/markdown.ts");
+const { cacheMermaidSvg, clearMermaidSvgCache, mermaidSvgCacheKey } = await jiti.import("./MermaidBlock.tsx");
+const { loadPrismLanguage } = await jiti.import("@/lib/prism-languages");
+const { loadHtmlParser, loadKatex, normalizeDisplayMath, markdownPreviewRemarkPlugins, markdownPreviewRehypePlugins, markdownRemarkPlugins, markdownRehypePlugins } = await jiti.import("@/lib/markdown");
+await Promise.all([loadKatex(), loadHtmlParser()]);
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 
 function renderMarkdown(markdown, props = {}) {
@@ -117,10 +120,35 @@ test("keeps local file markdown links in the app", () => {
   assert.doesNotMatch(fileUrlHtml, /target=|rel=|\snode=/);
 });
 
+test("keeps Windows drive report links in chat and user messages", () => {
+  for (const keepLineBreaks of [false, true]) {
+    for (const url of ["C:/reports/REPORT.md", "/C:/reports/REPORT.md", "d:/报告 one%20%2520.md:12:3#片段"]) {
+      const normalized = `file:///${url.replace(/^\//, "")}`;
+      const expected = renderMarkdown(`[report](<${normalized}>)`, { keepLineBreaks });
+      assert.equal(renderMarkdown(`[report](<${url}>)`, { keepLineBreaks }), expected);
+      assert.equal(renderMarkdown(`[report][ref]\n\n[ref]: <${url}>`, { keepLineBreaks }), expected);
+      assert.match(expected, /href="file:\/\/\//);
+      assert.doesNotMatch(expected, /target=|rel=/);
+      const inert = renderMarkdown(`[report](<${url}>)`, { keepLineBreaks, onOpenFile: undefined });
+      assert.match(inert, /<a target="_blank" rel="noopener noreferrer">report<\/a>/);
+    }
+  }
+});
+
+test("opens a bare file name with a line suffix in the app", () => {
+  const html = renderMarkdown("[app.ts:42](app.ts:42) <a href=\"README.md:10\">readme</a>");
+  assert.match(html, /<a href="app\.ts:42">app\.ts:42<\/a>/);
+  assert.match(html, /<a href="README\.md:10">readme<\/a>/);
+  assert.doesNotMatch(html, /target=/);
+  for (const props of [{ onOpenFile: undefined }, { onOpenFile: undefined, onNavigateLink() {} }]) {
+    assert.doesNotMatch(renderMarkdown("[app.ts:42](app.ts:42)", props), /href=/);
+  }
+});
+
 test("keeps file URLs inert without an in-app file handler", () => {
   const html = renderMarkdown("[report](file:///home/me/project/report.html)", { onOpenFile: undefined });
 
-  assert.match(html, /<a href="" target="_blank" rel="noopener noreferrer">report<\/a>/);
+  assert.match(html, /<a target="_blank" rel="noopener noreferrer">report<\/a>/);
 });
 
 test("keeps single-tilde CJK numeric ranges literal instead of striking them", () => {
@@ -248,6 +276,16 @@ test("does not normalize LaTeX delimiters inside Markdown code", () => {
   assert.equal(normalizeDisplayMath(markdown), markdown);
 });
 
+test("renders map notation as inline math in completed and streamed replies", () => {
+  const markdown = String.raw`Let \(F:\Sigma\to S^3\) be a minimal immersion, with \(x\in\Sigma\).`;
+  for (const isStreaming of [false, true]) {
+    const html = renderMarkdown(markdown, { isStreaming });
+    assert.equal((html.match(/class="katex"/g) ?? []).length, 2, html);
+    assert.doesNotMatch(html, /katex-error|katex-display/);
+    assert.match(html, /<annotation encoding="application\/x-tex">F:\\Sigma\\to S\^3<\/annotation>/);
+  }
+});
+
 test("does not normalize LaTeX delimiters inside raw HTML code", () => {
   const markdown = "<code>\\(inline\\)</code>\n\n<pre>\n\\(block\\)\n</pre>";
 
@@ -270,12 +308,17 @@ test("previews completed Mermaid diagrams by default", () => {
   assert.doesNotMatch(html, /A --&gt; B/);
 });
 
-test("keeps Mermaid source visible while the response is streaming", () => {
-  const html = renderMarkdown("```mermaid\ngraph TD\n  A --> B\n```", { isStreaming: true });
+test("keeps an open Mermaid fence as source while streaming, and previews it once closed", () => {
+  const open = renderMarkdown("```mermaid\ngraph TD\n  A --> B", { isStreaming: true });
 
-  assert.doesNotMatch(html, /mermaid-block-loading/);
-  assert.match(html, />Preview</);
-  assert.match(html, /A --&gt; B/);
+  assert.doesNotMatch(open, /mermaid-block-loading/);
+  assert.match(open, />Preview</);
+  assert.match(open, /A --&gt; B/);
+
+  const closed = renderMarkdown("```mermaid\ngraph TD\n  A --> B\n```", { isStreaming: true });
+  assert.match(closed, /mermaid-block-loading/);
+  assert.match(closed, />Source</);
+  assert.doesNotMatch(closed, /A --&gt; B/);
 });
 
 test("opens markdown images in the shared image preview", () => {
@@ -287,6 +330,24 @@ test("opens markdown images in the shared image preview", () => {
   assert.match(localHtml, /<img[^>]+alt="chart"/);
   assert.match(remoteHtml, /<button[^>]+aria-label="Preview image: logo"[^>]*>/);
   assert.match(remoteHtml, /<img[^>]+src="https:\/\/example\.com\/logo\.png"/);
+});
+
+test("local media carries the session id so files outside the allowed roots authorize", () => {
+  const sessionId = "01a2c0cd-bc59-7230-88b7-dd75a3f59e93";
+  const html = renderMarkdown("![ide](/tmp/abm-78022-76006-ide/ide-01.png)\n\n![clip](/tmp/abm-78022-76006-ide/clip.mp4)", { sessionId });
+  const sources = [...html.matchAll(/<img[^>]+src="([^"]*)"/g)].map((match) => match[1]);
+  assert.deepEqual(sources, [`/api/files/tmp/abm-78022-76006-ide/ide-01.png?type=read&amp;sessionId=${sessionId}`]);
+  assert.match(html, new RegExp(`<video (?=[^>]*controls="")(?=[^>]*src="/api/files/tmp/abm-78022-76006-ide/clip\\.mp4\\?type=read&amp;sessionId=${sessionId}")[^>]*>`));
+});
+
+test("shows an image at a Windows drive path through the file API (#2159)", () => {
+  for (const props of [{ cwd: "D:/repro" }, { cwd: "D:/repro", onOpenFile: undefined }]) {
+    const html = renderMarkdown("![rel](image.png)\n\n![abs](<D:/repro/image.png>)", props);
+    const sources = [...html.matchAll(/<img[^>]+src="([^"]*)"/g)].map((match) => match[1]);
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1], sources[0]);
+    assert.match(sources[1], /^\/api\/files\/.+\?type=read$/);
+  }
 });
 
 test("keeps linked markdown images as links instead of nested preview buttons", () => {
@@ -376,9 +437,37 @@ test("keeps typed line breaks in tight list items and headings", () => {
   assert.match(ordered, /<li>看门狗的原理是（ ）<br\/>A\. 监控温度<br\/>B\. 计数器<\/li>/);
   assert.match(ordered, /<li>下一题<\/li>/);
   // The newline before a nested list separates blocks, so it must not become a <br>.
-  assert.match(nested, /<li>outer<br\/>more\n<ul>\n<li>inner<\/li>/);
+  assert.match(nested, /<li>outer<br\/>more\n<ul\b[^>]*>\n<li>inner<\/li>/);
   assert.match(heading, /<h1>Heading one<br\/>heading two<\/h1>/);
   assert.doesNotMatch(renderMarkdown("- alpha\n\n- beta", { keepLineBreaks: true }), /<br/);
+});
+
+test("keeps a custom message's text layout as pi's TUI does", () => {
+  const layout = (markdown) => renderMarkdown(markdown, { keepTextLayout: true });
+
+  assert.match(layout("╭──╮\n│  ACP  │\n╰──╯\nnext"), /<p>╭──╮<br\/>│  ACP  │<br\/>╰──╯<br\/>next<\/p>/);
+  assert.match(layout("Breakdown:\n  Tool   ██  46%\n  Code   █   15%"), /<p>Breakdown:<br\/> {2}Tool {3}██ {2}46%<br\/> {2}Code {3}█ {3}15%<\/p>/);
+  // The first line's indent, and each line's own: more than a code block's four.
+  assert.match(layout("  one\n      two\nthree"), /<p> {2}one<br\/> {6}two<br\/>three<\/p>/);
+  // Past inline nodes, which split the text and leave its pieces without a position.
+  assert.match(layout("via http://a.test/x\n  next **b**\n  **c**"), /<\/a><br\/> {2}next <strong>b<\/strong><br\/> {2}<strong>c<\/strong><\/p>/);
+  assert.match(layout("*one\n  two*\n  three"), /<em>one<br\/> {2}two<\/em><br\/> {2}three<\/p>/);
+  // A code span across lines moves on by a line with no break to count.
+  assert.match(layout("`a\nb`\n    c\n  d"), />a b<\/code><br\/> {4}c<br\/> {2}d<\/p>/);
+  assert.match(layout("one\r\n  two\r\n    three"), /<p>one<br\/> {2}two<br\/> {4}three<\/p>/);
+  assert.match(layout("a  \n  b\\\n  c"), /<p>a<br\/> {2}b<br\/> {2}c<\/p>/);
+
+  // Markdown still renders, and each paragraph counts its own lines.
+  assert.match(layout("# Title\n\ntext\n\n\n  more\n    lines"), /<h1>Title<\/h1>\n<p>text<\/p>\n<p> {2}more<br\/> {4}lines<\/p>/);
+  assert.match(layout("    code\n      block"), /markdown-code-block[\s\S]*> {2}block</);
+  assert.match(layout("<b>hi</b>\nnext"), /&lt;b&gt;hi&lt;\/b&gt;<br\/>next/);
+  // A list's or a quote's own prefix is not an indent.
+  assert.match(layout("- a\n  b\n- c"), /<li>a<br\/>b<\/li>/);
+  assert.match(layout("> a\n>   b"), /<p>a<br\/>b<\/p>/);
+
+  // Other messages stay as they were.
+  assert.match(renderMarkdown("one\n  two", { keepLineBreaks: true }), /<p>one<br\/>two<\/p>/);
+  assert.match(renderMarkdown("one\n  two"), /<p>one\ntwo<\/p>/);
 });
 
 test("renders a hard break once when keeping line breaks", () => {
@@ -401,19 +490,154 @@ test("leaves code and math line endings alone when keeping line breaks", () => {
   assert.match(emphasis, /<em>one<br\/>two<\/em>/);
 });
 
-test("keeps a block that opens a raw-text tag as it renders without line breaks", () => {
-  // A <br> after an unclosed <textarea> or <script> ends rehype-raw's raw-text
-  // state, which glued the lines together or dropped the rest of the block.
-  for (const markdown of [
-    "Use a <textarea> here\nand a button\nplease",
-    "Set <title>My\nPage</title> first\nthen deploy",
-    "add <script>a()\nb()</script> to the page\nthen reload",
-    "some *<style>x\ny</style>* then\nnext",
-  ]) {
-    assert.equal(renderMarkdown(markdown, { keepLineBreaks: true }), renderMarkdown(markdown));
+test("display math gets a Copy button for its LaTeX source; inline math does not", () => {
+  const copyButtons = (html) => (html.match(/markdown-math-copy/g) ?? []).length;
+  const markdown = "$$\n\\frac{a}{b} < c\n$$\n\n```math\na^2\n```\n\nInline $x$ and $$y$$ stay plain.";
+  for (const props of [{}, { onNavigateLink() {} }, { isStreaming: true }]) {
+    const html = renderMarkdown(markdown, props);
+    assert.equal(copyButtons(html), 2);
+    assert.equal((html.match(/class="katex-display"/g) ?? []).length, 2);
+    assert.doesNotMatch(html, /data-math-source/);
   }
+  // The source is the Markdown's, kept before KaTeX writes its glyphs.
+  const sources = [];
+  renderToStaticMarkup(React.createElement(ReactMarkdown, {
+    remarkPlugins: markdownRemarkPlugins,
+    rehypePlugins: markdownRehypePlugins,
+    components: {
+      div({ node, children }) {
+        sources.push(node.properties.dataMathSource);
+        return React.createElement("div", null, children);
+      },
+    },
+  }, markdown));
+  assert.deepEqual(sources, ["\\frac{a}{b} < c", "a^2"]);
+  // A half-streamed formula renders KaTeX's error text and still copies.
+  assert.equal(copyButtons(renderMarkdown("$$\n\\frac{a", { isStreaming: true })), 1);
+  // A user's own HTML cannot carry the attribute: the sanitizer drops it.
+  assert.equal(copyButtons(renderMarkdown('<div data-math-source="x">hi</div>')), 0);
+});
 
-  assert.match(renderMarkdown("normal <kbd>Ctrl</kbd>\nline two", { keepLineBreaks: true }), /<\/kbd><br\/>line two/);
-  const list = renderMarkdown("- item <textarea>\n  more\n- two\n  lines", { keepLineBreaks: true });
-  assert.match(list, /<li>two<br\/>lines<\/li>/);
+test("shows a user message's HTML as the text typed, like pi's TUI", () => {
+  // #1407: the tag was parsed by rehype-raw and stripped by the sanitizer.
+  const sample = '<TableOperator v-model="columns" :tableId="TABLE_ID_CONST.BUSINESS.${basic.businessModule.toUpperCase()}.Demo" :refresh="queryData" /> 咋更离谱呢，要不就去掉 ${basic.businessModule.toUpperCase()} 不要这个变量，直接拼后面部分';
+  const escaped = sample.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  assert.equal(renderMarkdown(sample, { keepLineBreaks: true }), `<div class="markdown-body markdown-bidi"><p>${escaped}</p></div>`);
+
+  // Inline and block HTML, raw-text tags included, keep their characters and line breaks.
+  assert.match(renderMarkdown("normal <kbd>Ctrl</kbd>\nline two", { keepLineBreaks: true }), /<p>normal &lt;kbd&gt;Ctrl&lt;\/kbd&gt;<br\/>line two<\/p>/);
+  assert.match(renderMarkdown("Use a <textarea> here\nand a button", { keepLineBreaks: true }), /<p>Use a &lt;textarea&gt; here<br\/>and a button<\/p>/);
+  assert.match(renderMarkdown("<div>\n<b>hi</b>\n</div>\n\nafter", { keepLineBreaks: true }), /<p>&lt;div&gt;<br\/>&lt;b&gt;hi&lt;\/b&gt;<br\/>&lt;\/div&gt;<\/p>\n<p>after<\/p>/);
+  assert.match(renderMarkdown("- item <script>a()</script>\n- <!-- note -->", { keepLineBreaks: true }), /<li>item &lt;script&gt;a\(\)&lt;\/script&gt;<\/li>\n<li>&lt;!-- note --&gt;<\/li>/);
+  assert.match(renderMarkdown("> <img src=x onerror=alert(1)>", { keepLineBreaks: true }), /<blockquote dir="auto">\n<p>&lt;img src=x onerror=alert\(1\)&gt;<\/p>\n<\/blockquote>/);
+
+  // Markdown around it still renders; code keeps its own text; assistant text keeps rendering HTML.
+  const mixed = renderMarkdown("**bold** <u>x</u> [link](https://example.com) `<b>`\n\n```html\n<p>code</p>\n```", { keepLineBreaks: true });
+  assert.match(mixed, /<strong>bold<\/strong> &lt;u&gt;x&lt;\/u&gt; <a href="https:\/\/example\.com"[^>]*>link<\/a> <code[^>]*>&lt;b&gt;<\/code>/);
+  assert.match(mixed, /&lt;p&gt;code&lt;\/p&gt;/);
+  assert.match(renderMarkdown("normal <kbd>Ctrl</kbd>"), /<kbd>Ctrl<\/kbd>/);
+});
+
+test("quotes, lists and tables take their own direction without flipping the message", () => {
+  const html = renderMarkdown("> سلام!\n\nEnglish explanation.\n\n1. اول\n\n| ستون |\n| --- |\n| مقدار |");
+  assert.match(html, /^<div class="markdown-body markdown-bidi"><blockquote dir="auto">/);
+  assert.match(html, /<p>English explanation\.<\/p>/);
+  assert.match(html, /<ol [^>]*\bdir="auto"/);
+  assert.match(html, /<div class="markdown-table-frame" dir="auto"><div class="markdown-table-wrap">/);
+  // No word counting: the first strong character decides, so quoting a phrase never flips a sentence.
+  assert.match(renderMarkdown("What does «خوش آمدید» mean?"), /<p>What does/);
+  assert.match(renderMarkdown("- What does «خوش آمدید» mean?"), /<ul dir="auto">\n<li>What does/);
+});
+
+test("code and math use LTR inside mixed prose, including during streaming", () => {
+  const text = "```js\nexample();\n```\n\n`--help` را اجرا کنید.\n\n$x + 1$\n\n$$\nx + 1\n$$";
+  for (const isStreaming of [false, true]) {
+    const html = renderMarkdown(text, { isStreaming });
+    assert.match(html, /<div class="markdown-code-block" dir="ltr">/);
+    assert.match(html, /<code class="markdown-inline-code" dir="ltr"[^>]*>--help<\/code>/);
+    assert.match(html, /<span class="katex" dir="ltr">/);
+    assert.match(html, /<div class="markdown-math-display" dir="ltr">/);
+  }
+});
+
+test("renders bracket display math inside a blockquote", () => {
+  const html = renderMarkdown("> \\[\n> x^2\n> \\]");
+
+  assert.match(html, /<blockquote[ >]/);
+  assert.match(html, /class="katex-display"/);
+  assert.doesNotMatch(html, /katex-error/);
+});
+
+test("closed diagram fences preview while a reply streams, without turning Prism on for code fences", async () => {
+  await loadPrismLanguage("javascript");
+  clearMermaidSvgCache();
+  const originalDOMParser = globalThis.DOMParser;
+  globalThis.DOMParser = class {
+    parseFromString(source) {
+      const tag = source.match(/<([a-zA-Z][\w:-]*)([^>]*)>/);
+      const xmlns = tag?.[2].match(/\sxmlns="([^"]*)"/)?.[1];
+      return {
+        getElementsByTagName: () => [],
+        documentElement: tag ? {
+          localName: tag[1],
+          namespaceURI: xmlns || null,
+          hasAttribute: (name) => name === "xmlns" && xmlns !== undefined,
+        } : null,
+      };
+    }
+  };
+
+  try {
+    const mermaidSrc = "graph TD\nA-->B";
+    cacheMermaidSvg(mermaidSvgCacheKey(false, mermaidSrc), '<svg data-diagram="mermaid"></svg>');
+
+    const streamingReply = [
+      "Intro paragraph.",
+      "",
+      "```svg",
+      '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect/></svg>',
+      "```",
+      "",
+      "```mermaid",
+      mermaidSrc,
+      "```",
+      "",
+      "```plantuml",
+      "@startuml",
+      "A -> B",
+      "@enduml",
+      "```",
+      "",
+      "```javascript",
+      "const finishedCode = 1;",
+      "```",
+      "",
+      "```svg",
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect',
+    ].join("\n");
+
+    const html = renderMarkdown(streamingReply, { isStreaming: true });
+    // Closed svg and mermaid fences preview straight away.
+    assert.match(html, /<img src="data:image\/svg\+xml;charset=utf-8,/);
+    assert.match(html, /data-diagram="mermaid"/);
+    // Closed plantuml fence enables its Render on plantuml.com button (not disabled).
+    assert.match(html, /<button[^>]*>Render on plantuml\.com<\/button>/);
+    assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>Render on plantuml\.com<\/button>/);
+    // Open svg fence stays as source with a disabled Preview button.
+    assert.match(html, /<button[^>]*disabled=""[^>]*>Preview<\/button>/);
+    assert.match(html, /&lt;svg xmlns=&quot;http:\/\/www\.w3\.org\/2000\/svg&quot;&gt;&lt;rect/);
+    // Closed regular code fence still skips Prism highlighting while streaming (#433).
+    assert.match(html, /const finishedCode = 1;/);
+    assert.doesNotMatch(html, /class="token/);
+
+    // Once streaming ends, the finished message highlights the code fence and reuses the cached Mermaid SVG.
+    const finished = renderMarkdown(streamingReply.replace('<svg xmlns="http://www.w3.org/2000/svg"><rect', '<svg xmlns="http://www.w3.org/2000/svg"/>\n```'), { isStreaming: false });
+    assert.match(finished, /class="token/);
+    assert.match(finished, /data-diagram="mermaid"/);
+    assert.doesNotMatch(finished, /mermaid-block-loading/);
+  } finally {
+    clearMermaidSvgCache();
+    if (originalDOMParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = originalDOMParser;
+  }
 });
